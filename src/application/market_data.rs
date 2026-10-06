@@ -233,9 +233,8 @@ impl MarketDataService {
                 .ok_or(MarketDataServiceError::UnknownMarket)?;
 
         let interval_seconds = interval.seconds();
-        let current_bucket =
-            interval.bucket_start(Utc::now().timestamp());
-        
+        let current_bucket = interval.bucket_start(Utc::now().timestamp());
+
         let end_timestamp = current_bucket
             .checked_add(interval_seconds)
             .ok_or(MarketDataServiceError::InvalidCandleRange)?;

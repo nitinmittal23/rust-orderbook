@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use metrics::counter;
 use serde::Serialize;
 
 use crate::{
@@ -74,16 +75,6 @@ impl ApiError {
             code: code.to_string(),
             message: message.to_string(),
         }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let body = ErrorResponse {
-            code: self.code,
-            message: self.message,
-        };
-        (self.status, Json(body)).into_response()
     }
 }
 
@@ -295,5 +286,23 @@ impl From<MarketDataServiceError> for ApiError {
                 Self::internal("DATABASE_ERROR", "database operation failed")
             }
         }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        counter!(
+            "orderbook_api_errors_total",
+            "code" => self.code.clone(),
+            "status" => self.status.as_u16().to_string(),
+        )
+        .increment(1);
+
+        let body = ErrorResponse {
+            code: self.code,
+            message: self.message,
+        };
+
+        (self.status, Json(body)).into_response()
     }
 }

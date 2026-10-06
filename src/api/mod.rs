@@ -1,7 +1,9 @@
+use crate::observability::track_http_requests;
 use axum::{
-    Router,
+    Extension, Router, middleware,
     routing::{delete, get, post},
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 pub use state::AppState;
 
 mod decimal;
@@ -10,9 +12,10 @@ mod error;
 mod handlers;
 mod state;
 
-pub fn router(state: AppState) -> Router {
+pub fn router(state: AppState, metrics_handle: PrometheusHandle) -> Router {
     Router::new()
         .route("/health", get(handlers::health))
+        .route("/metrics", get(handlers::metrics))
         .route(
             "/markets/{base}/{quote}/book-ticker",
             get(handlers::book_ticker),
@@ -47,5 +50,7 @@ pub fn router(state: AppState) -> Router {
             "/markets/{base}/{quote}/candles",
             get(handlers::get_candles),
         )
+        .layer(middleware::from_fn(track_http_requests))
+        .layer(Extension(metrics_handle))
         .with_state(state)
 }

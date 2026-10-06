@@ -1,8 +1,10 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 use num_traits::ToPrimitive;
 use sqlx::{FromRow, types::BigDecimal};
 use uuid::Uuid;
@@ -981,13 +983,12 @@ pub async fn get_candles(
 ) -> Result<Json<CandlesResponse>, ApiError> {
     let interval_text = query.interval.unwrap_or_else(|| "1m".to_string());
 
-    let interval = CandleInterval::try_from(interval_text.as_str())
-        .map_err(|_| {
-            ApiError::bad_request(
-                "UNSUPPORTED_CANDLE_INTERVAL",
-                "supported intervals are 1s, 1m, 3m, 5m, 15m, 30m, 1h, 4h, 6h, 12h, 1d, and 1w",
-            )
-        })?;
+    let interval = CandleInterval::try_from(interval_text.as_str()).map_err(|_| {
+        ApiError::bad_request(
+            "UNSUPPORTED_CANDLE_INTERVAL",
+            "supported intervals are 1s, 1m, 3m, 5m, 15m, 30m, 1h, 4h, 6h, 12h, 1d, and 1w",
+        )
+    })?;
 
     let limit = query.limit.unwrap_or(100);
 
@@ -1372,4 +1373,11 @@ pub async fn market_stats(
             quote_decimals,
         )?,
     }))
+}
+
+pub async fn metrics(Extension(metrics_handle): Extension<PrometheusHandle>) -> impl IntoResponse {
+    (
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        metrics_handle.render(),
+    )
 }

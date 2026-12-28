@@ -35,6 +35,57 @@ pub struct PlaceLimitOrder {
     pub price: Price,
 }
 
+pub struct PlaceMarketOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub request: MarketOrderRequest,
+}
+
+pub struct PlaceStopLimitOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub side: Side,
+    pub quantity: Quantity,
+    pub stop_price: Price,
+    pub limit_price: Price,
+}
+
+pub struct CancelOrder {
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub order_id: OrderId,
+}
+
+pub enum EngineCommand {
+    Limit(PlaceLimitOrder),
+    Market(PlaceMarketOrder),
+    StopLimit(PlaceStopLimitOrder),
+    Cancel(CancelOrder),
+}
+
+pub enum EngineResult {
+    Placed(OrderPlacementResult),
+    Cancelled(OrderCancellationResult),
+}
+
+impl EngineResult {
+    pub fn into_placement(self) -> Result<OrderPlacementResult, TradingServiceError> {
+        match self {
+            Self::Placed(result) => Ok(result),
+            Self::Cancelled(_) => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_cancellation(self) -> Result<OrderCancellationResult, TradingServiceError> {
+        match self {
+            Self::Cancelled(result) => Ok(result),
+            Self::Placed(_) => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TradingService {
     exchange: Arc<Mutex<Exchange>>,
@@ -71,6 +122,29 @@ fn order_status_name(status: OrderStatus) -> &'static str {
 impl TradingService {
     pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
         Self { exchange, db }
+    }
+
+    pub async fn execute(
+        &self,
+        command: EngineCommand,
+    ) -> Result<EngineResult, TradingServiceError> {
+        match command {
+            EngineCommand::Limit(order) => self
+                .place_limit_order(order)
+                .await
+                .map(EngineResult::Placed),
+            EngineCommand::Market(order) => self
+                .place_market_order(order)
+                .await
+                .map(EngineResult::Placed),
+            EngineCommand::StopLimit(order) => self
+                .place_stop_limit_order(order)
+                .await
+                .map(EngineResult::Placed),
+            EngineCommand::Cancel(cancel) => {
+                self.cancel_order(cancel).await.map(EngineResult::Cancelled)
+            }
+        }
     }
 
     async fn persist_placement_result(
@@ -260,7 +334,7 @@ impl TradingService {
         Ok(())
     }
 
-    pub async fn place_limit_order(
+    async fn place_limit_order(
         &self,
         command: PlaceLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
@@ -393,13 +467,17 @@ impl TradingService {
         Ok(result)
     }
 
-    pub async fn place_market_order(
+    async fn place_market_order(
         &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        request: MarketOrderRequest,
+        command: PlaceMarketOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
+        let PlaceMarketOrder {
+            client_order_id,
+            user_id,
+            pair,
+            request,
+        } = command;
+
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
@@ -534,16 +612,20 @@ impl TradingService {
         Ok(result)
     }
 
-    pub async fn place_stop_limit_order(
+    async fn place_stop_limit_order(
         &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        side: Side,
-        quantity: Quantity,
-        stop_price: Price,
-        limit_price: Price,
+        command: PlaceStopLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
+        let PlaceStopLimitOrder {
+            client_order_id,
+            user_id,
+            pair,
+            side,
+            quantity,
+            stop_price,
+            limit_price,
+        } = command;
+
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
@@ -658,12 +740,16 @@ impl TradingService {
         Ok(result)
     }
 
-    pub async fn cancel_order(
+    async fn cancel_order(
         &self,
-        user_id: UserId,
-        pair: TradingPair,
-        order_id: OrderId,
+        command: CancelOrder,
     ) -> Result<OrderCancellationResult, TradingServiceError> {
+        let CancelOrder {
+            user_id,
+            pair,
+            order_id,
+        } = command;
+
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 

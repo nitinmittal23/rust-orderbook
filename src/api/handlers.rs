@@ -10,7 +10,12 @@ use sqlx::{FromRow, types::BigDecimal};
 use uuid::Uuid;
 
 use crate::{
-    application::{candle_interval::CandleInterval, trading::PlaceLimitOrder},
+    application::{
+        candle_interval::CandleInterval,
+        trading::{
+            CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
+        },
+    },
     domain::{
         asset::{Asset, AssetSymbol},
         order::Side,
@@ -213,18 +218,19 @@ pub async fn place_limit_order(
     let price = Price::new(price_atomic)
         .map_err(|_| ApiError::bad_request("INVALID_PRICE", "price must be greater than zero"))?;
 
+    let command = PlaceLimitOrder {
+        client_order_id: client_order_id.clone(),
+        user_id,
+        pair,
+        side,
+        quantity,
+        price,
+    };
     let result = state
         .trading_service
-        .place_limit_order(PlaceLimitOrder {
-            client_order_id: client_order_id.clone(),
-            user_id,
-            pair,
-            side,
-            quantity,
-            price,
-        })
-        .await
-        .map_err(ApiError::from)?;
+        .execute(EngineCommand::Limit(command))
+        .await?
+        .into_placement()?;
 
     let trades = result
         .trades()
@@ -339,11 +345,16 @@ pub async fn cancel_limit_order(
         (base_decimals, quote_decimals)
     };
 
+    let command = CancelOrder {
+        user_id,
+        pair,
+        order_id,
+    };
     let result = state
         .trading_service
-        .cancel_order(user_id, pair, order_id)
-        .await
-        .map_err(ApiError::from)?;
+        .execute(EngineCommand::Cancel(command))
+        .await?
+        .into_cancellation()?;
     let cancelled_order = result.cancelled_order();
 
     let price = cancelled_order.limit_price().ok_or_else(|| {
@@ -463,11 +474,17 @@ pub async fn place_market_order(
         }
     };
 
+    let command = PlaceMarketOrder {
+        client_order_id: client_order_id.clone(),
+        user_id,
+        pair,
+        request: market_request,
+    };
     let result = state
         .trading_service
-        .place_market_order(client_order_id.clone(), user_id, pair, market_request)
-        .await
-        .map_err(ApiError::from)?;
+        .execute(EngineCommand::Market(command))
+        .await?
+        .into_placement()?;
 
     let trades = result
         .trades()
@@ -579,19 +596,20 @@ pub async fn place_stop_limit_order(
         )
     })?;
 
+    let command = PlaceStopLimitOrder {
+        client_order_id: client_order_id.clone(),
+        user_id,
+        pair,
+        side,
+        quantity,
+        stop_price,
+        limit_price,
+    };
     let result = state
         .trading_service
-        .place_stop_limit_order(
-            client_order_id.clone(),
-            user_id,
-            pair,
-            side,
-            quantity,
-            stop_price,
-            limit_price,
-        )
-        .await
-        .map_err(ApiError::from)?;
+        .execute(EngineCommand::StopLimit(command))
+        .await?
+        .into_placement()?;
 
     let response = PlaceStopLimitOrderResponse {
         order_id: result.order_id().value().to_string(),

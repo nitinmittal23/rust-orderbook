@@ -20,6 +20,7 @@ use crate::{
     },
     exchange::{
         Exchange, ExchangeError, MarketOrderRequest, OrderCancellationResult, OrderPlacementResult,
+        PreparedTrade,
     },
     persistence::postgres::{
         balance_movements::{self, BalanceMovementInsert},
@@ -79,22 +80,25 @@ impl EngineCommand {
         }
     }
 
-    fn apply(&self, exchange: &mut Exchange) -> Result<EngineResult, ExchangeError> {
+    fn prepare<'a>(
+        &self,
+        exchange: &'a mut Exchange,
+    ) -> Result<PreparedTrade<'a, EngineResult>, ExchangeError> {
         match self {
             Self::Limit(order) => exchange
-                .place_limit_order(
+                .prepare_limit_order(
                     order.user_id,
                     &order.pair,
                     order.side,
                     order.price,
                     order.quantity,
                 )
-                .map(EngineResult::Placed),
+                .map(|trade| trade.map_result(EngineResult::Placed)),
             Self::Market(order) => exchange
-                .place_market_order(order.user_id, &order.pair, order.request)
-                .map(EngineResult::Placed),
+                .prepare_market_order(order.user_id, &order.pair, order.request)
+                .map(|trade| trade.map_result(EngineResult::Placed)),
             Self::StopLimit(order) => exchange
-                .place_stop_limit_order(
+                .prepare_stop_limit_order(
                     order.user_id,
                     &order.pair,
                     order.side,
@@ -102,10 +106,10 @@ impl EngineCommand {
                     order.limit_price,
                     order.quantity,
                 )
-                .map(EngineResult::Placed),
+                .map(|trade| trade.map_result(EngineResult::Placed)),
             Self::Cancel(cancel) => exchange
-                .cancel_order(cancel.user_id, &cancel.pair, cancel.order_id)
-                .map(EngineResult::Cancelled),
+                .prepare_cancellation(cancel.user_id, &cancel.pair, cancel.order_id)
+                .map(|trade| trade.map_result(EngineResult::Cancelled)),
         }
     }
 }
@@ -376,10 +380,9 @@ impl TradingWorker {
             .begin()
             .await
             .map_err(TradingServiceError::Database)?;
-        let mut staged_exchange = exchange.clone();
         // The savepoint lets a rejected command roll back its writes while
         // the outer transaction still records the rejection.
-        let result = match Self::dispatch(attempt.as_mut(), &mut staged_exchange, command).await {
+        let result = match Self::dispatch(attempt.as_mut(), exchange, command).await {
             Ok(output) => {
                 attempt
                     .commit()
@@ -404,24 +407,21 @@ impl TradingWorker {
             .commit()
             .await
             .map_err(TradingServiceError::Database)?;
-        if result.is_ok() {
-            *exchange = staged_exchange;
-        }
-        Ok(result)
+        Ok(result.map(PreparedTrade::publish))
     }
 
-    async fn dispatch(
+    async fn dispatch<'a>(
         connection: &mut PgConnection,
-        exchange: &mut Exchange,
+        exchange: &'a mut Exchange,
         command: EngineCommand,
-    ) -> Result<EngineResult, TradingServiceError> {
+    ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
         let (user_id, pair) = command.user_and_pair();
         let context = Self::load_trading_context(connection, user_id, pair).await?;
-        let result = command
-            .apply(exchange)
+        let trade = command
+            .prepare(exchange)
             .map_err(TradingServiceError::Exchange)?;
 
-        match (command, &result) {
+        match (command, trade.result()) {
             (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
                 Self::persist_limit_order(connection, context, order, placement).await?;
             }
@@ -437,7 +437,7 @@ impl TradingWorker {
             _ => return Err(TradingServiceError::UnexpectedEngineOutput),
         }
 
-        Ok(result)
+        Ok(trade)
     }
 
     async fn load_trading_context(
@@ -1197,10 +1197,12 @@ mod tests {
             let (decoded_sequence, decoded_command) = decode_command(&json).unwrap();
             assert_eq!(decoded_sequence, sequence);
 
-            let result = command.apply(&mut first);
+            let result = command.prepare(&mut first).map(PreparedTrade::publish);
             assert_eq!(
                 result,
-                decoded_command.apply(&mut second),
+                decoded_command
+                    .prepare(&mut second)
+                    .map(PreparedTrade::publish),
                 "command {sequence}"
             );
 

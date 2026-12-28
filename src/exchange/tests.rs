@@ -364,6 +364,49 @@ fn limit_buy_locks_quote_and_rests_on_market() {
 }
 
 #[test]
+fn dropping_a_prepared_order_keeps_the_live_exchange_unchanged() {
+    let mut exchange = Exchange::new();
+    let seller = UserId::new(1);
+    let base = AssetSymbol::new("ETH").unwrap();
+    let quote = AssetSymbol::new("USD").unwrap();
+    let pair = TradingPair::new(base.clone(), quote).unwrap();
+    for symbol in [pair.base(), pair.quote()] {
+        exchange
+            .register_asset(Asset::new(symbol.clone(), 0).unwrap())
+            .unwrap();
+    }
+    let price = Price::new(1).unwrap();
+    let quantity = Quantity::new(1);
+    exchange
+        .create_market(pair.clone(), price, quantity)
+        .unwrap();
+    exchange
+        .deposit(seller, &base, AssetAmount::new(1))
+        .unwrap();
+
+    let pending = exchange
+        .prepare_limit_order(seller, &pair, Side::Sell, price, quantity)
+        .unwrap();
+    assert_eq!(pending.result().order_id(), OrderId::new(1));
+    drop(pending);
+
+    let book = exchange.market(&pair).unwrap().order_book();
+    assert_eq!(book.best_ask(), None);
+    let balance = exchange.ledger().balance(seller, &base);
+    assert_eq!(balance.available(), AssetAmount::new(1));
+    assert_eq!(balance.locked(), AssetAmount::new(0));
+
+    let placed = exchange
+        .place_limit_order(seller, &pair, Side::Sell, price, quantity)
+        .unwrap();
+    assert_eq!(placed.order_id(), OrderId::new(1));
+    assert_eq!(
+        exchange.market(&pair).unwrap().order_book().best_ask(),
+        Some(price)
+    );
+}
+
+#[test]
 fn crossing_limit_buy_settles_trade_and_refunds_price_improvement() {
     let mut exchange = Exchange::new();
 

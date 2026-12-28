@@ -1,7 +1,4 @@
-use std::sync::Arc;
-
-use sqlx::{PgConnection, PgPool, types::BigDecimal};
-use tokio::sync::Mutex;
+use sqlx::{PgConnection, types::BigDecimal};
 
 use crate::{
     application::balance_mapping::{delta_to_big_decimal, movement_type},
@@ -30,11 +27,18 @@ pub struct DepositFunds {
     pub amount: AssetAmount,
 }
 
-#[derive(Clone)]
-pub struct AdminService {
-    exchange: Arc<Mutex<Exchange>>,
-    db: PgPool,
+pub struct CreateAsset {
+    pub asset: Asset,
+    pub name: String,
 }
+
+pub struct CreateMarket {
+    pub pair: TradingPair,
+    pub price_tick: Price,
+    pub quantity_step: Quantity,
+}
+
+pub struct AdminService;
 
 #[derive(Debug)]
 pub enum AdminServiceError {
@@ -56,55 +60,38 @@ pub enum AdminServiceError {
 }
 
 impl AdminService {
-    pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
-        Self { exchange, db }
-    }
-
-    pub async fn create_asset(
-        &self,
-        asset: Asset,
-        name: &str,
-    ) -> Result<AssetRecord, AdminServiceError> {
+    pub(crate) async fn prepare_asset<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: CreateAsset,
+    ) -> Result<PreparedTrade<'a, AssetRecord>, AdminServiceError> {
+        let CreateAsset { asset, name } = command;
         let name = name.trim();
         if name.is_empty() {
             return Err(AdminServiceError::InvalidAssetName);
         }
 
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        staged_exchange
-            .register_asset(asset.clone())
+        let prepared = exchange
+            .prepare_register_asset(asset.clone())
             .map_err(AdminServiceError::Exchange)?;
-
-        let mut transaction = self.db.begin().await.map_err(AdminServiceError::Database)?;
-
-        let record = assets::insert(transaction.as_mut(), &asset, name)
+        let record = assets::insert(connection, &asset, name)
             .await
             .map_err(AdminServiceError::Database)?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(AdminServiceError::Database)?;
-
-        *live_exchange = staged_exchange;
-
-        Ok(record)
+        Ok(prepared.map_result(|()| record))
     }
 
-    pub async fn create_market(
-        &self,
-        pair: TradingPair,
-        price_tick: Price,
-        quantity_step: Quantity,
-    ) -> Result<MarketRecord, AdminServiceError> {
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self.db.begin().await.map_err(AdminServiceError::Database)?;
-
-        let base = assets::find_by_symbol(transaction.as_mut(), pair.base())
+    pub(crate) async fn prepare_market<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: CreateMarket,
+    ) -> Result<PreparedTrade<'a, MarketRecord>, AdminServiceError> {
+        let CreateMarket {
+            pair,
+            price_tick,
+            quantity_step,
+        } = command;
+        let base = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownBaseAsset)?;
@@ -113,7 +100,7 @@ impl AdminService {
             return Err(AdminServiceError::BaseAssetDisabled);
         }
 
-        let quote = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownQuoteAsset)?;
@@ -122,28 +109,14 @@ impl AdminService {
             return Err(AdminServiceError::QuoteAssetDisabled);
         }
 
-        staged_exchange
-            .create_market(pair, price_tick, quantity_step)
+        let prepared = exchange
+            .prepare_create_market(pair, price_tick, quantity_step)
             .map_err(AdminServiceError::Exchange)?;
-
-        let record = markets::insert(
-            transaction.as_mut(),
-            base.id,
-            quote.id,
-            price_tick,
-            quantity_step,
-        )
-        .await
-        .map_err(AdminServiceError::Database)?;
-
-        transaction
-            .commit()
+        let record = markets::insert(connection, base.id, quote.id, price_tick, quantity_step)
             .await
             .map_err(AdminServiceError::Database)?;
 
-        *live_exchange = staged_exchange;
-
-        Ok(record)
+        Ok(prepared.map_result(|()| record))
     }
 
     pub(crate) async fn prepare_deposit<'a>(

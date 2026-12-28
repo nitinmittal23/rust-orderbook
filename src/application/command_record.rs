@@ -5,13 +5,13 @@ use std::num::NonZeroU64;
 
 use crate::{
     application::{
-        admin::DepositFunds,
+        admin::{CreateAsset, CreateMarket, DepositFunds},
         trading::{
             CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
         },
     },
     domain::{
-        asset::AssetSymbol,
+        asset::{Asset, AssetSymbol},
         order::Side,
         pair::TradingPair,
         primitives::{AssetAmount, OrderId, Price, Quantity, UserId},
@@ -35,6 +35,19 @@ enum CommandRecord {
         user_id: u64,
         asset: String,
         amount: u128,
+    },
+    AssetV1 {
+        sequence: NonZeroU64,
+        symbol: String,
+        name: String,
+        decimals: u8,
+    },
+    MarketV1 {
+        sequence: NonZeroU64,
+        base: String,
+        quote: String,
+        price_tick: u128,
+        quantity_step: u128,
     },
 }
 
@@ -147,6 +160,23 @@ pub fn encode_command(
                 amount: deposit.amount.value(),
             });
         }
+        EngineCommand::CreateAsset(create) => {
+            return serde_json::to_string(&CommandRecord::AssetV1 {
+                sequence,
+                symbol: create.asset.symbol().as_str().to_owned(),
+                name: create.name.clone(),
+                decimals: create.asset.decimals(),
+            });
+        }
+        EngineCommand::CreateMarket(create) => {
+            return serde_json::to_string(&CommandRecord::MarketV1 {
+                sequence,
+                base: create.pair.base().as_str().to_owned(),
+                quote: create.pair.quote().as_str().to_owned(),
+                price_tick: create.price_tick.value(),
+                quantity_step: create.quantity_step.value(),
+            });
+        }
     };
 
     serde_json::to_string(&CommandRecord::V1 {
@@ -186,11 +216,42 @@ pub fn decode_command(json: &str) -> Result<(NonZeroU64, EngineCommand), Command
                 }),
             ));
         }
+        CommandRecord::AssetV1 {
+            sequence,
+            symbol,
+            name,
+            decimals,
+        } => {
+            let symbol = AssetSymbol::new(&symbol).map_err(|_| CommandRecordError::InvalidAsset)?;
+            let asset =
+                Asset::new(symbol, decimals).map_err(|_| CommandRecordError::InvalidAsset)?;
+            return Ok((
+                sequence,
+                EngineCommand::CreateAsset(CreateAsset { asset, name }),
+            ));
+        }
+        CommandRecord::MarketV1 {
+            sequence,
+            base,
+            quote,
+            price_tick,
+            quantity_step,
+        } => {
+            let pair = decode_pair(&base, &quote)?;
+            let price_tick =
+                Price::new(price_tick).map_err(|_| CommandRecordError::InvalidPrice)?;
+            return Ok((
+                sequence,
+                EngineCommand::CreateMarket(CreateMarket {
+                    pair,
+                    price_tick,
+                    quantity_step: Quantity::new(quantity_step),
+                }),
+            ));
+        }
     };
 
-    let base = AssetSymbol::new(&base).map_err(|_| CommandRecordError::InvalidPair)?;
-    let quote = AssetSymbol::new(&quote).map_err(|_| CommandRecordError::InvalidPair)?;
-    let pair = TradingPair::new(base, quote).map_err(|_| CommandRecordError::InvalidPair)?;
+    let pair = decode_pair(&base, &quote)?;
     let user_id = UserId::new(user_id);
 
     let command = match action {
@@ -253,6 +314,12 @@ pub fn decode_command(json: &str) -> Result<(NonZeroU64, EngineCommand), Command
     };
 
     Ok((sequence, command))
+}
+
+fn decode_pair(base: &str, quote: &str) -> Result<TradingPair, CommandRecordError> {
+    let base = AssetSymbol::new(base).map_err(|_| CommandRecordError::InvalidPair)?;
+    let quote = AssetSymbol::new(quote).map_err(|_| CommandRecordError::InvalidPair)?;
+    TradingPair::new(base, quote).map_err(|_| CommandRecordError::InvalidPair)
 }
 
 #[cfg(test)]

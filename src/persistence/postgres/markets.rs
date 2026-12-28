@@ -13,7 +13,7 @@ pub struct MarketStateUpdate {
     pub next_trade_sequence: i64,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, FromRow, PartialEq, Eq)]
 pub struct MarketRecord {
     pub id: i64,
     pub base_asset_id: i64,

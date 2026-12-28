@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     application::{
-        admin::DepositFunds,
+        admin::{CreateAsset, CreateMarket, DepositFunds},
         candle_interval::CandleInterval,
         trading::{
             CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
@@ -634,10 +634,13 @@ pub async fn create_asset(
     })?;
 
     let record = state
-        .admin_service
-        .create_asset(asset, &request.name)
-        .await
-        .map_err(ApiError::from)?;
+        .trading_service
+        .execute(EngineCommand::CreateAsset(CreateAsset {
+            asset,
+            name: request.name,
+        }))
+        .await?
+        .into_asset()?;
 
     let decimals = u8::try_from(record.decimals).map_err(|_| {
         ApiError::internal("INVALID_STORED_ASSET", "stored asset decimals are invalid")
@@ -702,10 +705,14 @@ pub async fn create_market(
     }
 
     let record = state
-        .admin_service
-        .create_market(pair.clone(), price_tick, quantity_step)
-        .await
-        .map_err(ApiError::from)?;
+        .trading_service
+        .execute(EngineCommand::CreateMarket(CreateMarket {
+            pair: pair.clone(),
+            price_tick,
+            quantity_step,
+        }))
+        .await?
+        .into_market()?;
 
     let response = MarketResponse {
         id: record.id,

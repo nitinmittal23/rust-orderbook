@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     accounting::ledger::{BalanceMovementReason, BalanceSnapshot},
     application::{
-        admin::{AdminService, AdminServiceError, DepositFunds},
+        admin::{AdminService, AdminServiceError, CreateAsset, CreateMarket, DepositFunds},
         balance_mapping::{delta_to_big_decimal, movement_type},
         command_record::{CommandRecordError, decode_command, encode_command},
     },
@@ -29,11 +29,12 @@ use crate::{
         PreparedTrade,
     },
     persistence::postgres::{
+        assets::AssetRecord,
         balance_movements::{self, BalanceMovementInsert},
         balances::{self, BalanceWrite},
         command_journal,
         deposits::DepositRecord,
-        markets::{self, MarketStateUpdate},
+        markets::{self, MarketRecord, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
     },
@@ -77,6 +78,8 @@ pub enum EngineCommand {
     StopLimit(PlaceStopLimitOrder),
     Cancel(CancelOrder),
     Deposit(DepositFunds),
+    CreateAsset(CreateAsset),
+    CreateMarket(CreateMarket),
 }
 
 impl EngineCommand {
@@ -86,7 +89,7 @@ impl EngineCommand {
             Self::Market(order) => Some((order.user_id, &order.pair)),
             Self::StopLimit(order) => Some((order.user_id, &order.pair)),
             Self::Cancel(order) => Some((order.user_id, &order.pair)),
-            Self::Deposit(_) => None,
+            Self::Deposit(_) | Self::CreateAsset(_) | Self::CreateMarket(_) => None,
         }
     }
 
@@ -120,7 +123,9 @@ impl EngineCommand {
             Self::Cancel(cancel) => exchange
                 .prepare_cancellation(cancel.user_id, &cancel.pair, cancel.order_id)
                 .map(|trade| trade.map_result(EngineResult::Cancelled)),
-            Self::Deposit(_) => return Err(TradingServiceError::UnexpectedEngineOutput),
+            Self::Deposit(_) | Self::CreateAsset(_) | Self::CreateMarket(_) => {
+                return Err(TradingServiceError::UnexpectedEngineOutput);
+            }
         }
         .map_err(TradingServiceError::Exchange)
     }
@@ -131,6 +136,8 @@ pub enum EngineResult {
     Placed(OrderPlacementResult),
     Cancelled(OrderCancellationResult),
     Deposited(DepositRecord),
+    AssetCreated(AssetRecord),
+    MarketCreated(MarketRecord),
 }
 
 impl EngineResult {
@@ -151,6 +158,20 @@ impl EngineResult {
     pub fn into_deposit(self) -> Result<DepositRecord, TradingServiceError> {
         match self {
             Self::Deposited(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_asset(self) -> Result<AssetRecord, TradingServiceError> {
+        match self {
+            Self::AssetCreated(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_market(self) -> Result<MarketRecord, TradingServiceError> {
+        match self {
+            Self::MarketCreated(record) => Ok(record),
             _ => Err(TradingServiceError::UnexpectedEngineOutput),
         }
     }
@@ -192,7 +213,7 @@ struct TradingWorker {
 #[derive(Debug)]
 pub enum TradingServiceError {
     Exchange(ExchangeError),
-    Deposit(AdminServiceError),
+    Admin(AdminServiceError),
     Database(sqlx::Error),
     UnknownUser,
     UserDisabled,
@@ -217,8 +238,20 @@ impl TradingServiceError {
             Self::Database(sqlx::Error::Database(error)) => {
                 error.constraint() == Some("orders_user_client_id_unique")
             }
-            Self::Deposit(
-                AdminServiceError::UnknownUser
+            Self::Admin(
+                AdminServiceError::InvalidAssetName
+                | AdminServiceError::UnknownBaseAsset
+                | AdminServiceError::UnknownQuoteAsset
+                | AdminServiceError::BaseAssetDisabled
+                | AdminServiceError::QuoteAssetDisabled
+                | AdminServiceError::Exchange(
+                    ExchangeError::AssetAlreadyRegistered
+                    | ExchangeError::MarketAlreadyExists
+                    | ExchangeError::MarketCreation(_)
+                    | ExchangeError::UnknownBaseAsset
+                    | ExchangeError::UnknownQuoteAsset,
+                )
+                | AdminServiceError::UnknownUser
                 | AdminServiceError::UserDisabled
                 | AdminServiceError::UnknownAsset
                 | AdminServiceError::AssetDisabled
@@ -476,7 +509,19 @@ impl TradingWorker {
                 return AdminService::prepare_deposit(connection, exchange, deposit)
                     .await
                     .map(|prepared| prepared.map_result(EngineResult::Deposited))
-                    .map_err(TradingServiceError::Deposit);
+                    .map_err(TradingServiceError::Admin);
+            }
+            EngineCommand::CreateAsset(asset) => {
+                return AdminService::prepare_asset(connection, exchange, asset)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::AssetCreated))
+                    .map_err(TradingServiceError::Admin);
+            }
+            EngineCommand::CreateMarket(market) => {
+                return AdminService::prepare_market(connection, exchange, market)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::MarketCreated))
+                    .map_err(TradingServiceError::Admin);
             }
             order => order,
         };

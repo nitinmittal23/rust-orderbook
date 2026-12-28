@@ -67,6 +67,7 @@ pub(crate) struct LedgerDraft<'a> {
     changes: Ledger,
 }
 
+#[derive(Clone)]
 pub(crate) struct BalanceChanges(Ledger);
 
 impl BalanceChanges {

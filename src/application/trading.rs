@@ -495,6 +495,8 @@ impl TradingWorker {
         mut commands: mpsc::Receiver<JournaledCommand>,
         settlements: mpsc::Sender<SettlementRequest>,
     ) -> Result<(), TradingServiceError> {
+        // The API reads the committed exchange. Only the matcher uses this working copy.
+        let mut working = exchange.lock().await.clone();
         while let Some(JournaledCommand {
             committed_at,
             entry:
@@ -506,28 +508,48 @@ impl TradingWorker {
                 },
         }) = commands.recv().await
         {
-            let mut live = exchange.clone().lock_owned().await;
             record_stage_duration("matcher_queue", committed_at.elapsed());
             metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
-            let work = if command.order_details().is_some() {
-                let pending = Self::prepare_order(&mut validation, &mut live, command)
-                    .await
-                    .map(|(changes, settlement)| PendingOrder {
-                        changes: changes.detach(),
-                        settlement,
-                    });
-                // The matcher waits for confirmation, but readers can see the committed book.
-                drop(live);
-                SettlementWork::Order(pending)
-            } else {
-                SettlementWork::Administration {
-                    exchange: live,
-                    command,
+            let result = if command.order_details().is_some() {
+                let prepared = Self::prepare_order(&mut validation, &mut working, command).await;
+                let pending = prepared.map(|(changes, settlement)| PendingOrder {
+                    changes: changes.detach(),
+                    settlement,
+                });
+                let advanced = pending.is_ok();
+                if let Ok(order) = &pending {
+                    order.changes.clone().publish(&mut working);
                 }
+
+                let result = Self::request_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Order(pending),
+                )
+                .await?;
+                if advanced && result.is_err() {
+                    // A late database rejection can invalidate the private changes.
+                    working = exchange.lock().await.clone();
+                }
+                result
+            } else {
+                let live = exchange.clone().lock_owned().await;
+                let result = Self::request_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Administration {
+                        exchange: live,
+                        command,
+                    },
+                )
+                .await?;
+                if result.is_ok() {
+                    working = exchange.lock().await.clone();
+                }
+                result
             };
 
-            let result = Self::request_settlement(&settlements, sequence, work).await?;
             // A caller can disconnect while its command is being processed.
             let _ = reply.send(result);
         }

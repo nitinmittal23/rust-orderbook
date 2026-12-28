@@ -20,7 +20,7 @@ use crate::matching::{
     },
 };
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BalanceOperationResult {
@@ -159,15 +159,16 @@ impl OrderCancellationResult {
 #[derive(Clone)]
 pub struct Exchange {
     assets: HashMap<AssetSymbol, Asset>,
-    markets: HashMap<TradingPair, Market>,
+    markets: HashMap<TradingPair, Arc<Market>>,
     ledger: Ledger,
     next_order_id: u64,
 }
 
 /// Exchange updates waiting for the settlement transaction to commit.
+#[derive(Clone)]
 pub(crate) struct ExchangeChanges {
     asset: Option<Asset>,
-    market: Option<Market>,
+    market: Option<Arc<Market>>,
     balances: BalanceChanges,
     next_order_id: u64,
 }
@@ -326,7 +327,7 @@ impl Exchange {
         let market = Market::new(pair, base_asset, price_tick, quantity_step)
             .map_err(ExchangeError::MarketCreation)?;
         let mut prepared = self.unchanged(());
-        prepared.changes.market = Some(market);
+        prepared.changes.market = Some(Arc::new(market));
         Ok(prepared)
     }
 
@@ -335,7 +336,7 @@ impl Exchange {
     }
 
     pub fn market(&self, pair: &TradingPair) -> Option<&Market> {
-        self.markets.get(pair)
+        self.markets.get(pair).map(Arc::as_ref)
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -617,8 +618,7 @@ impl Exchange {
 
         let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
-            .markets
-            .get(pair)
+            .market(pair)
             .ok_or(ExchangeError::UnknownMarket)?
             .clone();
         let mut balance_movements = vec![Self::order_lock_movement(
@@ -647,7 +647,7 @@ impl Exchange {
         Ok(PreparedTrade {
             changes: ExchangeChanges {
                 asset: None,
-                market: Some(staged_market),
+                market: Some(Arc::new(staged_market)),
                 balances: staged_ledger.into_changes(),
                 next_order_id: following_order_id,
             },
@@ -687,8 +687,7 @@ impl Exchange {
 
         let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
-            .markets
-            .get(pair)
+            .market(pair)
             .ok_or(ExchangeError::UnknownMarket)?
             .clone();
         let mut balance_movements = vec![Self::order_lock_movement(
@@ -780,7 +779,7 @@ impl Exchange {
         Ok(PreparedTrade {
             changes: ExchangeChanges {
                 asset: None,
-                market: Some(staged_market),
+                market: Some(Arc::new(staged_market)),
                 balances: staged_ledger.into_changes(),
                 next_order_id: following_order_id,
             },
@@ -825,8 +824,7 @@ impl Exchange {
 
         let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
-            .markets
-            .get(pair)
+            .market(pair)
             .ok_or(ExchangeError::UnknownMarket)?
             .clone();
 
@@ -852,7 +850,7 @@ impl Exchange {
         Ok(PreparedTrade {
             changes: ExchangeChanges {
                 asset: None,
-                market: Some(staged_market),
+                market: Some(Arc::new(staged_market)),
                 balances: staged_ledger.into_changes(),
                 next_order_id: following_order_id,
             },
@@ -892,8 +890,7 @@ impl Exchange {
     ) -> Result<PreparedTrade<'_, OrderCancellationResult>, ExchangeError> {
         let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
-            .markets
-            .get(pair)
+            .market(pair)
             .ok_or(ExchangeError::UnknownMarket)?
             .clone();
         let cancelled_order = staged_market
@@ -942,7 +939,7 @@ impl Exchange {
         Ok(PreparedTrade {
             changes: ExchangeChanges {
                 asset: None,
-                market: Some(staged_market),
+                market: Some(Arc::new(staged_market)),
                 balances: staged_ledger.into_changes(),
                 next_order_id: self.next_order_id,
             },
@@ -994,7 +991,7 @@ impl Exchange {
         )
         .map_err(ExchangeRestoreError::Market)?;
 
-        self.markets.insert(pair, market);
+        self.markets.insert(pair, Arc::new(market));
 
         Ok(())
     }
@@ -1025,7 +1022,7 @@ impl Exchange {
             .get_mut(pair)
             .ok_or(ExchangeRestoreError::Exchange(ExchangeError::UnknownMarket))?;
 
-        market
+        Arc::make_mut(market)
             .restore_active_order(order)
             .map_err(ExchangeRestoreError::Market)
     }
@@ -1040,7 +1037,7 @@ impl Exchange {
             .get_mut(pair)
             .ok_or(ExchangeRestoreError::Exchange(ExchangeError::UnknownMarket))?;
 
-        market
+        Arc::make_mut(market)
             .restore_pending_stop(order)
             .map_err(ExchangeRestoreError::Market)
     }

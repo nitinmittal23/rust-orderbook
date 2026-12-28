@@ -1,6 +1,11 @@
 use chrono::Utc;
 use sqlx::{Acquire, FromRow, PgConnection, Postgres, pool::PoolConnection, types::BigDecimal};
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use std::{
+    collections::HashMap,
+    num::NonZeroU64,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
     task::JoinHandle,
@@ -141,12 +146,16 @@ const COMMAND_QUEUE_CAPACITY: usize = 256;
 const JOURNAL_BATCH_SIZE: usize = 32;
 
 struct QueuedCommand {
+    enqueued_at: Instant,
     sequence: i64,
     command: EngineCommand,
     reply: oneshot::Sender<Result<EngineResult, TradingServiceError>>,
 }
 
-struct JournaledCommand(QueuedCommand);
+struct JournaledCommand {
+    committed_at: Instant,
+    entry: QueuedCommand,
+}
 
 #[derive(Clone)]
 pub struct TradingService {
@@ -222,6 +231,11 @@ fn order_status_name(status: OrderStatus) -> &'static str {
     }
 }
 
+fn record_stage_duration(stage: &'static str, elapsed: Duration) {
+    metrics::histogram!("orderbook_trading_stage_seconds", "stage" => stage)
+        .record(elapsed.as_secs_f64());
+}
+
 impl TradingService {
     pub async fn start(
         exchange: Arc<Mutex<Exchange>>,
@@ -256,6 +270,7 @@ impl TradingService {
         &self,
         command: EngineCommand,
     ) -> Result<EngineResult, TradingServiceError> {
+        let started = Instant::now();
         let (reply, response) = oneshot::channel();
 
         {
@@ -272,15 +287,16 @@ impl TradingService {
 
             *last_sequence = sequence;
             slot.send(QueuedCommand {
+                enqueued_at: Instant::now(),
                 sequence,
                 command,
                 reply,
             });
         }
 
-        response
-            .await
-            .map_err(|_| TradingServiceError::WorkerUnavailable)?
+        let result = response.await;
+        record_stage_duration("command", started.elapsed());
+        result.map_err(|_| TradingServiceError::WorkerUnavailable)?
     }
 }
 
@@ -294,7 +310,9 @@ async fn write_journal(
     let mut records = Vec::with_capacity(JOURNAL_BATCH_SIZE);
 
     while commands.recv_many(&mut batch, JOURNAL_BATCH_SIZE).await != 0 {
+        let started = Instant::now();
         for entry in &batch {
+            record_stage_duration("journal_queue", started.duration_since(entry.enqueued_at));
             let number = u64::try_from(entry.sequence)
                 .ok()
                 .and_then(NonZeroU64::new)
@@ -305,16 +323,20 @@ async fn write_journal(
                     .map_err(TradingServiceError::JournalEncode)?,
             );
         }
-        command_journal::append_batch(&mut connection, &sequences, &records)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        let written = command_journal::append_batch(&mut connection, &sequences, &records).await;
+        let committed_at = Instant::now();
+        record_stage_duration("journal_batch", committed_at.duration_since(started));
+        written.map_err(TradingServiceError::Database)?;
         sequences.clear();
         records.clear();
 
         // The insert commits before the matcher can see any command in this batch.
         for entry in batch.drain(..) {
             journaled
-                .send(JournaledCommand(entry))
+                .send(JournaledCommand {
+                    committed_at,
+                    entry,
+                })
                 .await
                 .map_err(|_| TradingServiceError::WorkerUnavailable)?;
         }
@@ -349,13 +371,19 @@ impl TradingWorker {
         mut self,
         mut commands: mpsc::Receiver<JournaledCommand>,
     ) -> Result<(), TradingServiceError> {
-        while let Some(JournaledCommand(QueuedCommand {
-            sequence,
-            command,
-            reply,
-        })) = commands.recv().await
+        while let Some(JournaledCommand {
+            committed_at,
+            entry:
+                QueuedCommand {
+                    sequence,
+                    command,
+                    reply,
+                    ..
+                },
+        }) = commands.recv().await
         {
             let mut exchange = self.exchange.lock().await;
+            record_stage_duration("matcher_queue", committed_at.elapsed());
             let result =
                 Self::process(&mut self.connection, &mut exchange, sequence, command).await?;
 
@@ -401,6 +429,7 @@ impl TradingWorker {
             Err(error) => return Err(error),
         };
 
+        let started = Instant::now();
         command_journal::finish(transaction.as_mut(), sequence, result.is_ok())
             .await
             .map_err(TradingServiceError::Database)?;
@@ -408,6 +437,7 @@ impl TradingWorker {
             .commit()
             .await
             .map_err(TradingServiceError::Database)?;
+        record_stage_duration("commit_and_checkpoint", started.elapsed());
         Ok(result.map(PreparedTrade::publish))
     }
 
@@ -417,26 +447,34 @@ impl TradingWorker {
         command: EngineCommand,
     ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
         let (user_id, pair) = command.user_and_pair();
-        let context = Self::load_trading_context(connection, user_id, pair).await?;
-        let trade = command
-            .prepare(exchange)
-            .map_err(TradingServiceError::Exchange)?;
+        let started = Instant::now();
+        let context = Self::load_trading_context(connection, user_id, pair).await;
+        record_stage_duration("validation", started.elapsed());
+        let context = context?;
 
-        match (command, trade.result()) {
+        let started = Instant::now();
+        let trade = command.prepare(exchange);
+        record_stage_duration("matching", started.elapsed());
+        let trade = trade.map_err(TradingServiceError::Exchange)?;
+
+        let started = Instant::now();
+        let persisted = match (command, trade.result()) {
             (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
-                Self::persist_limit_order(connection, context, order, placement).await?;
+                Self::persist_limit_order(connection, context, order, placement).await
             }
             (EngineCommand::Market(order), EngineResult::Placed(placement)) => {
-                Self::persist_market_order(connection, context, order, placement).await?;
+                Self::persist_market_order(connection, context, order, placement).await
             }
             (EngineCommand::StopLimit(order), EngineResult::Placed(placement)) => {
-                Self::persist_stop_limit_order(connection, context, order, placement).await?;
+                Self::persist_stop_limit_order(connection, context, order, placement).await
             }
             (EngineCommand::Cancel(cancel), EngineResult::Cancelled(cancellation)) => {
-                Self::persist_cancellation(connection, context, cancel, cancellation).await?;
+                Self::persist_cancellation(connection, context, cancel, cancellation).await
             }
-            _ => return Err(TradingServiceError::UnexpectedEngineOutput),
-        }
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        };
+        record_stage_duration("settlement_writes", started.elapsed());
+        persisted?;
 
         Ok(trade)
     }

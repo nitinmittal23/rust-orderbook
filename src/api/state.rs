@@ -6,7 +6,6 @@ use crate::{
     application::{
         market_data::MarketDataService,
         trading::{TradingService, TradingServiceError},
-        user::UserService,
     },
     exchange::Exchange,
     persistence::postgres::command_journal,
@@ -17,7 +16,6 @@ pub struct AppState {
     pub(crate) exchange: Arc<Mutex<Exchange>>,
     pub(crate) db: PgPool,
     pub(crate) trading_service: TradingService,
-    pub(crate) user_service: UserService,
     pub(crate) market_data_service: MarketDataService,
 }
 
@@ -33,14 +31,12 @@ impl AppState {
             .map_err(TradingServiceError::Database)?;
         let (trading_service, worker) =
             TradingService::start(exchange.clone(), matcher_connection, writer_connection).await?;
-        let user_service = UserService::new(db.clone());
         let market_data_service = MarketDataService::new(db.clone());
         Ok((
             Self {
                 exchange,
                 db,
                 trading_service,
-                user_service,
                 market_data_service,
             },
             worker,

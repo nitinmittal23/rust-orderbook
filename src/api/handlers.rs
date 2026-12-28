@@ -16,6 +16,7 @@ use crate::{
         trading::{
             CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
         },
+        user::CreateUser,
     },
     domain::{
         asset::{Asset, AssetSymbol},
@@ -730,11 +731,12 @@ pub async fn create_user(
     State(state): State<AppState>,
     Json(request): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
+    let command = CreateUser::new(&request.display_name, &request.email)?;
     let record = state
-        .user_service
-        .create_user(&request.display_name, &request.email)
-        .await
-        .map_err(ApiError::from)?;
+        .trading_service
+        .execute(EngineCommand::CreateUser(command))
+        .await?
+        .into_user()?;
 
     let response = UserResponse {
         id: record.id,

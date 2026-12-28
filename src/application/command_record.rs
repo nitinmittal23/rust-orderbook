@@ -9,6 +9,7 @@ use crate::{
         trading::{
             CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
         },
+        user::CreateUser,
     },
     domain::{
         asset::{Asset, AssetSymbol},
@@ -48,6 +49,11 @@ enum CommandRecord {
         quote: String,
         price_tick: u128,
         quantity_step: u128,
+    },
+    UserV1 {
+        sequence: NonZeroU64,
+        display_name: String,
+        email: String,
     },
 }
 
@@ -93,6 +99,7 @@ pub enum CommandRecordError {
     Json(serde_json::Error),
     InvalidPair,
     InvalidAsset,
+    InvalidUser,
     InvalidPrice,
 }
 
@@ -177,6 +184,13 @@ pub fn encode_command(
                 quantity_step: create.quantity_step.value(),
             });
         }
+        EngineCommand::CreateUser(user) => {
+            return serde_json::to_string(&CommandRecord::UserV1 {
+                sequence,
+                display_name: user.display_name.clone(),
+                email: user.email.clone(),
+            });
+        }
     };
 
     serde_json::to_string(&CommandRecord::V1 {
@@ -248,6 +262,15 @@ pub fn decode_command(json: &str) -> Result<(NonZeroU64, EngineCommand), Command
                     quantity_step: Quantity::new(quantity_step),
                 }),
             ));
+        }
+        CommandRecord::UserV1 {
+            sequence,
+            display_name,
+            email,
+        } => {
+            let command = CreateUser::new(&display_name, &email)
+                .map_err(|_| CommandRecordError::InvalidUser)?;
+            return Ok((sequence, EngineCommand::CreateUser(command)));
         }
     };
 

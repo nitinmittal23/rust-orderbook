@@ -62,6 +62,52 @@ pub struct Ledger {
     balances: HashMap<UserId, HashMap<AssetSymbol, Balance>>,
 }
 
+pub(crate) struct LedgerDraft<'a> {
+    original: &'a Ledger,
+    changes: Ledger,
+}
+
+pub(crate) struct BalanceChanges(Ledger);
+
+impl BalanceChanges {
+    pub(crate) fn publish(self, ledger: &mut Ledger) {
+        for (user, balances) in self.0.balances {
+            ledger.balances.entry(user).or_default().extend(balances);
+        }
+    }
+}
+
+impl LedgerDraft<'_> {
+    // If a movement fails, the caller discards the whole draft.
+    pub(crate) fn apply_movements(
+        &mut self,
+        movements: &[BalanceMovement],
+    ) -> Result<(), LedgerError> {
+        for movement in movements {
+            let user = movement.user_id();
+            let asset = movement.asset();
+            let current = self
+                .changes
+                .find_balance(user, asset)
+                .unwrap_or_else(|| self.original.balance(user, asset));
+            let updated = Ledger::balance_after_movement(current, movement)?;
+            *self.changes.balance_mut(user, asset) = updated;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn snapshots_for_movements(
+        &self,
+        movements: &[BalanceMovement],
+    ) -> Vec<BalanceSnapshot> {
+        self.changes.snapshots_for_movements(movements)
+    }
+
+    pub(crate) fn into_changes(self) -> BalanceChanges {
+        BalanceChanges(self.changes)
+    }
+}
+
 impl BalanceSnapshot {
     pub(crate) fn new(
         user_id: UserId,
@@ -166,11 +212,21 @@ impl Ledger {
     }
 
     pub fn balance(&self, user_id: UserId, asset: &AssetSymbol) -> Balance {
+        self.find_balance(user_id, asset).unwrap_or_default()
+    }
+
+    fn find_balance(&self, user_id: UserId, asset: &AssetSymbol) -> Option<Balance> {
         self.balances
             .get(&user_id)
             .and_then(|assets| assets.get(asset))
             .copied()
-            .unwrap_or_default()
+    }
+
+    pub(crate) fn draft(&self) -> LedgerDraft<'_> {
+        LedgerDraft {
+            original: self,
+            changes: Ledger::new(),
+        }
     }
 
     fn balance_mut(&mut self, user_id: UserId, asset: &AssetSymbol) -> &mut Balance {
@@ -312,35 +368,34 @@ impl Ledger {
         }
     }
 
-    fn apply_movement(&mut self, movement: &BalanceMovement) -> Result<(), LedgerError> {
+    fn balance_after_movement(
+        balance: Balance,
+        movement: &BalanceMovement,
+    ) -> Result<Balance, LedgerError> {
         if movement.available_delta() == BalanceDelta::Unchanged
             && movement.locked_delta() == BalanceDelta::Unchanged
         {
             return Err(LedgerError::EmptyMovement);
         }
 
-        let balance = self.balance_mut(movement.user_id(), movement.asset());
-
         let new_available =
             Self::apply_available_delta(balance.available, movement.available_delta())?;
 
         let new_locked = Self::apply_locked_delta(balance.locked, movement.locked_delta())?;
 
-        balance.available = new_available;
-        balance.locked = new_locked;
-
-        Ok(())
+        Ok(Balance {
+            available: new_available,
+            locked: new_locked,
+        })
     }
 
     pub(crate) fn apply_movements(
         &mut self,
         movements: &[BalanceMovement],
     ) -> Result<(), LedgerError> {
-        let mut staged = self.clone();
-        for movement in movements {
-            staged.apply_movement(movement)?;
-        }
-        *self = staged;
+        let mut draft = self.draft();
+        draft.apply_movements(movements)?;
+        draft.into_changes().publish(self);
         Ok(())
     }
 
@@ -385,6 +440,41 @@ mod tests {
         let balance = ledger.balance(user_id, asset);
         assert_eq!(balance.available(), AssetAmount::new(expected_available));
         assert_eq!(balance.locked(), AssetAmount::new(expected_locked));
+    }
+
+    #[test]
+    fn draft_tracks_only_changed_balances_and_reads_its_latest_values() {
+        let mut ledger = Ledger::new();
+        let alice = UserId::new(1);
+        let bob = UserId::new(2);
+        let usd = AssetSymbol::new("USD").unwrap();
+        let eth = AssetSymbol::new("ETH").unwrap();
+        ledger.deposit(alice, &usd, AssetAmount::new(10)).unwrap();
+        ledger.deposit(alice, &eth, AssetAmount::new(3)).unwrap();
+        ledger.deposit(bob, &usd, AssetAmount::new(20)).unwrap();
+
+        let lock = BalanceMovement::new(
+            alice,
+            usd.clone(),
+            BalanceDelta::Decrease(AssetAmount::new(4)),
+            BalanceDelta::Increase(AssetAmount::new(4)),
+            BalanceMovementReason::OrderLock {
+                order_id: OrderId::new(1),
+            },
+        );
+        let mut draft = ledger.draft();
+        draft.apply_movements(std::slice::from_ref(&lock)).unwrap();
+        draft.apply_movements(std::slice::from_ref(&lock)).unwrap();
+
+        assert_eq!(draft.changes.balances.len(), 1);
+        assert_eq!(draft.changes.balances[&alice].len(), 1);
+        assert_balance(&ledger, alice, &usd, 10, 0);
+        let changes = draft.into_changes();
+        changes.publish(&mut ledger);
+
+        assert_balance(&ledger, alice, &usd, 2, 8);
+        assert_balance(&ledger, alice, &eth, 3, 0);
+        assert_balance(&ledger, bob, &usd, 20, 0);
     }
 
     #[test]

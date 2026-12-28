@@ -1,5 +1,6 @@
 use crate::accounting::ledger::{
-    BalanceDelta, BalanceMovement, BalanceMovementReason, BalanceSnapshot, Ledger, LedgerError,
+    BalanceChanges, BalanceDelta, BalanceMovement, BalanceMovementReason, BalanceSnapshot, Ledger,
+    LedgerDraft, LedgerError,
 };
 use crate::domain::{
     asset::{Asset, AssetSymbol},
@@ -166,7 +167,7 @@ pub struct Exchange {
 /// A command's result and the exchange changes that can be published after settlement.
 pub(crate) struct PreparedTrade<'a, T> {
     market: Market,
-    ledger: Ledger,
+    balances: BalanceChanges,
     next_order_id: u64,
     result: T,
     exchange: &'a mut Exchange,
@@ -180,7 +181,7 @@ impl<'a, T> PreparedTrade<'a, T> {
     pub(crate) fn map_result<U>(self, map: impl FnOnce(T) -> U) -> PreparedTrade<'a, U> {
         PreparedTrade {
             market: self.market,
-            ledger: self.ledger,
+            balances: self.balances,
             next_order_id: self.next_order_id,
             result: map(self.result),
             exchange: self.exchange,
@@ -188,7 +189,7 @@ impl<'a, T> PreparedTrade<'a, T> {
     }
 
     pub(crate) fn publish(self) -> T {
-        self.exchange.ledger = self.ledger;
+        self.balances.publish(&mut self.exchange.ledger);
         self.exchange
             .markets
             .insert(self.market.pair().clone(), self.market);
@@ -405,7 +406,7 @@ impl Exchange {
     }
 
     fn settle_generated_trade(
-        staged_ledger: &mut Ledger,
+        staged_ledger: &mut LedgerDraft<'_>,
         market: &Market,
         pair: &TradingPair,
         trade: &Trade,
@@ -529,7 +530,7 @@ impl Exchange {
             .ok_or(ExchangeError::OrderIdExhausted)?;
         let order_id = OrderId::new(self.next_order_id);
 
-        let mut staged_ledger = self.ledger.clone();
+        let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
             .markets
             .get(pair)
@@ -560,7 +561,7 @@ impl Exchange {
 
         Ok(PreparedTrade {
             market: staged_market,
-            ledger: staged_ledger,
+            balances: staged_ledger.into_changes(),
             next_order_id: following_order_id,
             result: OrderPlacementResult::from_matching(
                 order_id,
@@ -596,7 +597,7 @@ impl Exchange {
             .ok_or(ExchangeError::OrderIdExhausted)?;
         let order_id = OrderId::new(self.next_order_id);
 
-        let mut staged_ledger = self.ledger.clone();
+        let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
             .markets
             .get(pair)
@@ -690,7 +691,7 @@ impl Exchange {
 
         Ok(PreparedTrade {
             market: staged_market,
-            ledger: staged_ledger,
+            balances: staged_ledger.into_changes(),
             next_order_id: following_order_id,
             result: OrderPlacementResult::from_matching(
                 order_id,
@@ -731,7 +732,7 @@ impl Exchange {
             .ok_or(ExchangeError::OrderIdExhausted)?;
         let order_id = OrderId::new(self.next_order_id);
 
-        let mut staged_ledger = self.ledger.clone();
+        let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
             .markets
             .get(pair)
@@ -759,7 +760,7 @@ impl Exchange {
 
         Ok(PreparedTrade {
             market: staged_market,
-            ledger: staged_ledger,
+            balances: staged_ledger.into_changes(),
             next_order_id: following_order_id,
             result: OrderPlacementResult {
                 order_id,
@@ -795,7 +796,7 @@ impl Exchange {
         pair: &TradingPair,
         order_id: OrderId,
     ) -> Result<PreparedTrade<'_, OrderCancellationResult>, ExchangeError> {
-        let mut staged_ledger = self.ledger.clone();
+        let mut staged_ledger = self.ledger.draft();
         let mut staged_market = self
             .markets
             .get(pair)
@@ -846,7 +847,7 @@ impl Exchange {
 
         Ok(PreparedTrade {
             market: staged_market,
-            ledger: staged_ledger,
+            balances: staged_ledger.into_changes(),
             next_order_id: self.next_order_id,
             result: OrderCancellationResult {
                 cancelled_order,

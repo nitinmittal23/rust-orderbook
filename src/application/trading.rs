@@ -1,5 +1,8 @@
 use chrono::Utc;
-use sqlx::{Acquire, FromRow, PgConnection, Postgres, pool::PoolConnection, types::BigDecimal};
+use sqlx::{
+    Acquire, FromRow, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
+    types::BigDecimal,
+};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -7,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -231,6 +234,22 @@ struct OrderSettlement {
     result: EngineResult,
 }
 
+type CommandOutcome = Result<EngineResult, TradingServiceError>;
+
+struct SettlementRequest {
+    sequence: i64,
+    work: SettlementWork,
+    reply: oneshot::Sender<CommandOutcome>,
+}
+
+enum SettlementWork {
+    Order(Result<OrderSettlement, TradingServiceError>),
+    Administration {
+        exchange: OwnedMutexGuard<Exchange>,
+        command: EngineCommand,
+    },
+}
+
 struct TradingWorker {
     exchange: Arc<Mutex<Exchange>>,
     connection: PoolConnection<Postgres>,
@@ -324,20 +343,28 @@ fn record_stage_duration(stage: &'static str, elapsed: Duration) {
 impl TradingService {
     pub async fn start(
         exchange: Arc<Mutex<Exchange>>,
+        db: &PgPool,
         matcher_connection: PoolConnection<Postgres>,
         writer_connection: PoolConnection<Postgres>,
     ) -> Result<(Self, JoinHandle<Result<(), TradingServiceError>>), TradingServiceError> {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let (journaled, ready) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+        let (settlements, pending_settlements) = mpsc::channel(1);
+        let validation_connection = db.acquire().await.map_err(TradingServiceError::Database)?;
         let mut worker = TradingWorker {
             exchange,
             connection: matcher_connection,
         };
         let last_sequence = worker.recover().await?;
+        let TradingWorker {
+            exchange,
+            connection,
+        } = worker;
         let task = tokio::spawn(async move {
             tokio::try_join!(
                 write_journal(writer_connection, receiver, journaled),
-                worker.run(ready),
+                TradingWorker::run_matcher(exchange, validation_connection, ready, settlements),
+                TradingWorker::run_settlement(connection, pending_settlements),
             )?;
             Ok(())
         });
@@ -452,9 +479,11 @@ impl TradingWorker {
             .map_err(TradingServiceError::Database)
     }
 
-    async fn run(
-        mut self,
+    async fn run_matcher(
+        exchange: Arc<Mutex<Exchange>>,
+        mut validation: PoolConnection<Postgres>,
         mut commands: mpsc::Receiver<JournaledCommand>,
+        settlements: mpsc::Sender<SettlementRequest>,
     ) -> Result<(), TradingServiceError> {
         while let Some(JournaledCommand {
             committed_at,
@@ -467,15 +496,115 @@ impl TradingWorker {
                 },
         }) = commands.recv().await
         {
-            let mut exchange = self.exchange.lock().await;
+            let mut live = exchange.clone().lock_owned().await;
             record_stage_duration("matcher_queue", committed_at.elapsed());
-            let result =
-                Self::process(&mut self.connection, &mut exchange, sequence, command).await?;
+            metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
+
+            let result = if command.order_details().is_some() {
+                match Self::prepare_order(&mut validation, &mut live, command).await {
+                    Ok((changes, settlement)) => {
+                        let result = Self::request_settlement(
+                            &settlements,
+                            sequence,
+                            SettlementWork::Order(Ok(settlement)),
+                        )
+                        .await?;
+                        result.map(|result| changes.map_result(|()| result).publish())
+                    }
+                    Err(error) => {
+                        Self::request_settlement(
+                            &settlements,
+                            sequence,
+                            SettlementWork::Order(Err(error)),
+                        )
+                        .await?
+                    }
+                }
+            } else {
+                Self::request_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Administration {
+                        exchange: live,
+                        command,
+                    },
+                )
+                .await?
+            };
 
             // A caller can disconnect while its command is being processed.
             let _ = reply.send(result);
         }
         Ok(())
+    }
+
+    async fn request_settlement(
+        queue: &mpsc::Sender<SettlementRequest>,
+        sequence: i64,
+        work: SettlementWork,
+    ) -> Result<CommandOutcome, TradingServiceError> {
+        let (reply, confirmation) = oneshot::channel();
+        queue
+            .send(SettlementRequest {
+                sequence,
+                work,
+                reply,
+            })
+            .await
+            .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+        confirmation
+            .await
+            .map_err(|_| TradingServiceError::WorkerUnavailable)
+    }
+
+    async fn run_settlement(
+        mut connection: PoolConnection<Postgres>,
+        mut requests: mpsc::Receiver<SettlementRequest>,
+    ) -> Result<(), TradingServiceError> {
+        while let Some(SettlementRequest {
+            sequence,
+            work,
+            reply,
+        }) = requests.recv().await
+        {
+            let outcome = match work {
+                SettlementWork::Order(order) => {
+                    Self::settle_order(&mut connection, sequence, order).await?
+                }
+                SettlementWork::Administration {
+                    mut exchange,
+                    command,
+                } => Self::process(&mut connection, &mut exchange, sequence, command).await?,
+            };
+            let _ = reply.send(outcome);
+        }
+        Ok(())
+    }
+
+    async fn settle_order(
+        connection: &mut PgConnection,
+        sequence: i64,
+        order: Result<OrderSettlement, TradingServiceError>,
+    ) -> Result<CommandOutcome, TradingServiceError> {
+        let mut transaction = connection
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let outcome = match order {
+            Ok(order) => {
+                let mut attempt = transaction
+                    .begin()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                let persisted = Self::persist_order_settlement(attempt.as_mut(), order).await;
+                Self::finish_attempt(attempt, persisted).await?
+            }
+            Err(error) if error.is_command_rejection() => Err(error),
+            Err(error) => return Err(error),
+        };
+
+        Self::commit_outcome(transaction, sequence, outcome.is_ok()).await?;
+        Ok(outcome)
     }
 
     async fn process(
@@ -494,28 +623,43 @@ impl TradingWorker {
             .begin()
             .await
             .map_err(TradingServiceError::Database)?;
-        // The savepoint lets a rejected command roll back its writes while
-        // the outer transaction still records the rejection.
-        let result = match Self::dispatch(attempt.as_mut(), exchange, command).await {
-            Ok(output) => {
+        let outcome = Self::dispatch(attempt.as_mut(), exchange, command).await;
+        let outcome = Self::finish_attempt(attempt, outcome).await?;
+        Self::commit_outcome(transaction, sequence, outcome.is_ok()).await?;
+        Ok(outcome.map(PreparedTrade::publish))
+    }
+
+    async fn finish_attempt<T>(
+        attempt: Transaction<'_, Postgres>,
+        outcome: Result<T, TradingServiceError>,
+    ) -> Result<Result<T, TradingServiceError>, TradingServiceError> {
+        // A rejected command rolls back its writes while the outer transaction records the rejection.
+        match outcome {
+            Ok(result) => {
                 attempt
                     .commit()
                     .await
                     .map_err(TradingServiceError::Database)?;
-                Ok(output)
+                Ok(Ok(result))
             }
             Err(error) if error.is_command_rejection() => {
                 attempt
                     .rollback()
                     .await
                     .map_err(TradingServiceError::Database)?;
-                Err(error)
+                Ok(Err(error))
             }
-            Err(error) => return Err(error),
-        };
+            Err(error) => Err(error),
+        }
+    }
 
+    async fn commit_outcome(
+        mut transaction: Transaction<'_, Postgres>,
+        sequence: i64,
+        applied: bool,
+    ) -> Result<(), TradingServiceError> {
         let started = Instant::now();
-        command_journal::finish(transaction.as_mut(), sequence, result.is_ok())
+        command_journal::finish(transaction.as_mut(), sequence, applied)
             .await
             .map_err(TradingServiceError::Database)?;
         transaction
@@ -523,7 +667,7 @@ impl TradingWorker {
             .await
             .map_err(TradingServiceError::Database)?;
         record_stage_duration("commit_and_checkpoint", started.elapsed());
-        Ok(result.map(PreparedTrade::publish))
+        Ok(())
     }
 
     async fn dispatch<'a>(
@@ -558,6 +702,16 @@ impl TradingWorker {
             }
             order => order,
         };
+        let (changes, settlement) = Self::prepare_order(connection, exchange, command).await?;
+        let result = Self::persist_order_settlement(connection, settlement).await?;
+        Ok(changes.map_result(|()| result))
+    }
+
+    async fn prepare_order<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: EngineCommand,
+    ) -> Result<(PreparedTrade<'a, ()>, OrderSettlement), TradingServiceError> {
         let (user_id, pair, client_order_id) = command
             .order_details()
             .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
@@ -571,17 +725,14 @@ impl TradingWorker {
         record_stage_duration("matching", started.elapsed());
         let (changes, result) = trade?.split_result();
 
-        let settlement = OrderSettlement {
-            context,
-            command,
-            result,
-        };
-        let started = Instant::now();
-        let persisted = Self::persist_order_settlement(connection, settlement).await;
-        record_stage_duration("settlement_writes", started.elapsed());
-        let result = persisted?;
-
-        Ok(changes.map_result(|()| result))
+        Ok((
+            changes,
+            OrderSettlement {
+                context,
+                command,
+                result,
+            },
+        ))
     }
 
     async fn persist_order_settlement(
@@ -593,21 +744,24 @@ impl TradingWorker {
             command,
             result,
         } = settlement;
-        match (command, &result) {
+        let started = Instant::now();
+        let persisted = match (command, &result) {
             (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
-                Self::persist_limit_order(connection, context, order, placement).await?;
+                Self::persist_limit_order(connection, context, order, placement).await
             }
             (EngineCommand::Market(order), EngineResult::Placed(placement)) => {
-                Self::persist_market_order(connection, context, order, placement).await?;
+                Self::persist_market_order(connection, context, order, placement).await
             }
             (EngineCommand::StopLimit(order), EngineResult::Placed(placement)) => {
-                Self::persist_stop_limit_order(connection, context, order, placement).await?;
+                Self::persist_stop_limit_order(connection, context, order, placement).await
             }
             (EngineCommand::Cancel(cancel), EngineResult::Cancelled(cancellation)) => {
-                Self::persist_cancellation(connection, context, cancel, cancellation).await?;
+                Self::persist_cancellation(connection, context, cancel, cancellation).await
             }
-            _ => return Err(TradingServiceError::UnexpectedEngineOutput),
-        }
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        };
+        record_stage_duration("settlement_writes", started.elapsed());
+        persisted?;
 
         Ok(result)
     }

@@ -30,7 +30,8 @@ impl AppState {
             .await
             .map_err(TradingServiceError::Database)?;
         let (trading_service, worker) =
-            TradingService::start(exchange.clone(), matcher_connection, writer_connection).await?;
+            TradingService::start(exchange.clone(), &db, matcher_connection, writer_connection)
+                .await?;
         let market_data_service = MarketDataService::new(db.clone());
         Ok((
             Self {

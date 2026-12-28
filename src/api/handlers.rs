@@ -10,7 +10,7 @@ use sqlx::{FromRow, types::BigDecimal};
 use uuid::Uuid;
 
 use crate::{
-    application::candle_interval::CandleInterval,
+    application::{candle_interval::CandleInterval, trading::PlaceLimitOrder},
     domain::{
         asset::{Asset, AssetSymbol},
         order::Side,
@@ -215,14 +215,14 @@ pub async fn place_limit_order(
 
     let result = state
         .trading_service
-        .place_limit_order(
-            client_order_id.clone(),
+        .place_limit_order(PlaceLimitOrder {
+            client_order_id: client_order_id.clone(),
             user_id,
             pair,
             side,
             quantity,
             price,
-        )
+        })
         .await
         .map_err(ApiError::from)?;
 

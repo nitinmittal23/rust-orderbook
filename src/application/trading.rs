@@ -26,6 +26,15 @@ use crate::{
     },
 };
 
+pub struct PlaceLimitOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub side: Side,
+    pub quantity: Quantity,
+    pub price: Price,
+}
+
 #[derive(Clone)]
 pub struct TradingService {
     exchange: Arc<Mutex<Exchange>>,
@@ -253,13 +262,17 @@ impl TradingService {
 
     pub async fn place_limit_order(
         &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        side: Side,
-        quantity: Quantity,
-        price: Price,
+        command: PlaceLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
+        let PlaceLimitOrder {
+            client_order_id,
+            user_id,
+            pair,
+            side,
+            quantity,
+            price,
+        } = command;
+
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 

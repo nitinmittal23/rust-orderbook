@@ -1,13 +1,7 @@
 use chrono::Utc;
 use sqlx::{PgConnection, PgPool, types::BigDecimal};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
-use tokio::sync::Mutex;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -92,10 +86,22 @@ impl EngineResult {
     }
 }
 
+const COMMAND_QUEUE_CAPACITY: usize = 256;
+
+struct QueuedCommand {
+    sequence: u64,
+    command: EngineCommand,
+    reply: oneshot::Sender<Result<EngineResult, TradingServiceError>>,
+}
+
 #[derive(Clone)]
 pub struct TradingService {
+    commands: mpsc::Sender<QueuedCommand>,
+    last_command_sequence: Arc<Mutex<u64>>,
+}
+
+struct TradingWorker {
     exchange: Arc<Mutex<Exchange>>,
-    last_command_sequence: Arc<AtomicU64>,
     db: PgPool,
 }
 
@@ -112,6 +118,7 @@ pub enum TradingServiceError {
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
     CommandSequenceExhausted,
+    WorkerUnavailable,
     BaseAssetDisabled,
     QuoteAssetDisabled,
 }
@@ -129,31 +136,68 @@ fn order_status_name(status: OrderStatus) -> &'static str {
 
 impl TradingService {
     pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
+        let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+        let worker = TradingWorker { exchange, db };
+        tokio::spawn(worker.run(receiver));
+
         Self {
-            exchange,
-            last_command_sequence: Arc::new(AtomicU64::new(0)),
-            db,
+            commands,
+            last_command_sequence: Arc::new(Mutex::new(0)),
         }
-    }
-
-    fn next_command_sequence(&self) -> Result<u64, TradingServiceError> {
-        let previous = self
-            .last_command_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |sequence| {
-                sequence.checked_add(1)
-            })
-            .map_err(|_| TradingServiceError::CommandSequenceExhausted)?;
-
-        Ok(previous + 1)
     }
 
     pub async fn execute(
         &self,
         command: EngineCommand,
     ) -> Result<EngineResult, TradingServiceError> {
-        // Number commands once they have the same lock that protects matching.
+        let (reply, response) = oneshot::channel();
+
+        {
+            // Keep assigning a number and sending in order across HTTP requests.
+            let mut last_sequence = self.last_command_sequence.lock().await;
+            let slot = self
+                .commands
+                .reserve()
+                .await
+                .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+            let sequence = last_sequence
+                .checked_add(1)
+                .ok_or(TradingServiceError::CommandSequenceExhausted)?;
+
+            *last_sequence = sequence;
+            slot.send(QueuedCommand {
+                sequence,
+                command,
+                reply,
+            });
+        }
+
+        response
+            .await
+            .map_err(|_| TradingServiceError::WorkerUnavailable)?
+    }
+}
+
+impl TradingWorker {
+    async fn run(self, mut commands: mpsc::Receiver<QueuedCommand>) {
+        while let Some(QueuedCommand {
+            sequence,
+            command,
+            reply,
+        }) = commands.recv().await
+        {
+            let result = self.process(sequence, command).await;
+            // A caller can disconnect while its command is being processed.
+            let _ = reply.send(result);
+        }
+    }
+
+    async fn process(
+        &self,
+        sequence: u64,
+        command: EngineCommand,
+    ) -> Result<EngineResult, TradingServiceError> {
         let mut exchange = self.exchange.lock().await;
-        let sequence = self.next_command_sequence()?;
         metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
         match command {
@@ -928,5 +972,65 @@ impl TradingService {
 
         *live_exchange = staged_exchange;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::asset::AssetSymbol;
+
+    #[tokio::test]
+    async fn queue_pairs_each_command_with_its_sequence_and_reply() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let service = TradingService {
+            commands,
+            last_command_sequence: Arc::new(Mutex::new(0)),
+        };
+        let other_request = service.clone();
+        let pair = TradingPair::new(
+            AssetSymbol::new("ETH").unwrap(),
+            AssetSymbol::new("USD").unwrap(),
+        )
+        .unwrap();
+        let cancel = |id| {
+            EngineCommand::Cancel(CancelOrder {
+                user_id: UserId::new(1),
+                pair: pair.clone(),
+                order_id: OrderId::new(id),
+            })
+        };
+
+        let (first_result, second_result, ()) = tokio::join!(
+            biased;
+            service.execute(cancel(42)),
+            other_request.execute(cancel(43)),
+            async {
+                let first = receiver.recv().await.unwrap();
+                assert_eq!(first.sequence, 1);
+                assert!(matches!(
+                    first.command,
+                    EngineCommand::Cancel(cancel) if cancel.order_id == OrderId::new(42)
+                ));
+
+                let second = receiver.recv().await.unwrap();
+                assert_eq!(second.sequence, 2);
+                assert!(matches!(
+                    second.command,
+                    EngineCommand::Cancel(cancel) if cancel.order_id == OrderId::new(43)
+                ));
+
+                assert!(second.reply.send(Err(TradingServiceError::UserDisabled)).is_ok());
+                assert!(first.reply.send(Err(TradingServiceError::UnknownUser)).is_ok());
+            }
+        );
+        assert!(matches!(
+            first_result,
+            Err(TradingServiceError::UnknownUser)
+        ));
+        assert!(matches!(
+            second_result,
+            Err(TradingServiceError::UserDisabled)
+        ));
     }
 }

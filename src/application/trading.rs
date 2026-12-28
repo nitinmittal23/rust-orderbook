@@ -71,6 +71,47 @@ pub enum EngineCommand {
     Cancel(CancelOrder),
 }
 
+impl EngineCommand {
+    fn user_and_pair(&self) -> (UserId, &TradingPair) {
+        match self {
+            Self::Limit(order) => (order.user_id, &order.pair),
+            Self::Market(order) => (order.user_id, &order.pair),
+            Self::StopLimit(order) => (order.user_id, &order.pair),
+            Self::Cancel(order) => (order.user_id, &order.pair),
+        }
+    }
+
+    fn apply(&self, exchange: &mut Exchange) -> Result<EngineResult, ExchangeError> {
+        match self {
+            Self::Limit(order) => exchange
+                .place_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.price,
+                    order.quantity,
+                )
+                .map(EngineResult::Placed),
+            Self::Market(order) => exchange
+                .place_market_order(order.user_id, &order.pair, order.request)
+                .map(EngineResult::Placed),
+            Self::StopLimit(order) => exchange
+                .place_stop_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.stop_price,
+                    order.limit_price,
+                    order.quantity,
+                )
+                .map(EngineResult::Placed),
+            Self::Cancel(cancel) => exchange
+                .cancel_order(cancel.user_id, &cancel.pair, cancel.order_id)
+                .map(EngineResult::Cancelled),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum EngineResult {
     Placed(OrderPlacementResult),
@@ -108,6 +149,13 @@ struct JournaledCommand(QueuedCommand);
 pub struct TradingService {
     commands: mpsc::Sender<QueuedCommand>,
     last_command_sequence: Arc<Mutex<i64>>,
+}
+
+struct TradingContext {
+    user_id: i64,
+    base_asset_id: i64,
+    quote_asset_id: i64,
+    market_id: i64,
 }
 
 struct TradingWorker {
@@ -369,22 +417,81 @@ impl TradingWorker {
         exchange: &mut Exchange,
         command: EngineCommand,
     ) -> Result<EngineResult, TradingServiceError> {
-        match command {
-            EngineCommand::Limit(order) => Self::place_limit_order(connection, exchange, order)
-                .await
-                .map(EngineResult::Placed),
-            EngineCommand::Market(order) => Self::place_market_order(connection, exchange, order)
-                .await
-                .map(EngineResult::Placed),
-            EngineCommand::StopLimit(order) => {
-                Self::place_stop_limit_order(connection, exchange, order)
-                    .await
-                    .map(EngineResult::Placed)
+        let (user_id, pair) = command.user_and_pair();
+        let context = Self::load_trading_context(connection, user_id, pair).await?;
+        let result = command
+            .apply(exchange)
+            .map_err(TradingServiceError::Exchange)?;
+
+        match (command, &result) {
+            (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
+                Self::persist_limit_order(connection, context, order, placement).await?;
             }
-            EngineCommand::Cancel(cancel) => Self::cancel_order(connection, exchange, cancel)
-                .await
-                .map(EngineResult::Cancelled),
+            (EngineCommand::Market(order), EngineResult::Placed(placement)) => {
+                Self::persist_market_order(connection, context, order, placement).await?;
+            }
+            (EngineCommand::StopLimit(order), EngineResult::Placed(placement)) => {
+                Self::persist_stop_limit_order(connection, context, order, placement).await?;
+            }
+            (EngineCommand::Cancel(cancel), EngineResult::Cancelled(cancellation)) => {
+                Self::persist_cancellation(connection, context, cancel, cancellation).await?;
+            }
+            _ => return Err(TradingServiceError::UnexpectedEngineOutput),
         }
+
+        Ok(result)
+    }
+
+    async fn load_trading_context(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        pair: &TradingPair,
+    ) -> Result<TradingContext, TradingServiceError> {
+        let database_user_id = i64::try_from(user_id.value())
+            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+
+        let user = users::find_by_id(&mut *connection, database_user_id)
+            .await
+            .map_err(TradingServiceError::Database)?
+            .ok_or(TradingServiceError::UnknownUser)?;
+
+        if !user.enabled {
+            return Err(TradingServiceError::UserDisabled);
+        }
+
+        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
+            .await
+            .map_err(TradingServiceError::Database)?
+            .ok_or(TradingServiceError::UnknownBaseAsset)?;
+
+        if !base_asset.enabled {
+            return Err(TradingServiceError::BaseAssetDisabled);
+        }
+
+        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
+            .await
+            .map_err(TradingServiceError::Database)?
+            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
+
+        if !quote_asset.enabled {
+            return Err(TradingServiceError::QuoteAssetDisabled);
+        }
+
+        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
+            .await
+            .map_err(TradingServiceError::Database)?
+            .ok_or(TradingServiceError::UnknownMarket)?;
+
+        if !market.enabled {
+            return Err(TradingServiceError::MarketDisabled);
+        }
+
+        Ok(TradingContext {
+            user_id: database_user_id,
+            base_asset_id: base_asset.id,
+            quote_asset_id: quote_asset.id,
+            market_id: market.id,
+        })
     }
 
     async fn persist_placement_result(
@@ -574,62 +681,20 @@ impl TradingWorker {
         Ok(())
     }
 
-    async fn place_limit_order(
+    async fn persist_limit_order(
         connection: &mut PgConnection,
-        staged_exchange: &mut Exchange,
+        context: TradingContext,
         command: PlaceLimitOrder,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
         let PlaceLimitOrder {
             client_order_id,
-            user_id,
             pair,
             side,
             quantity,
             price,
+            ..
         } = command;
-
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let user = users::find_by_id(&mut *connection, database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_limit_order(user_id, &pair, side, price, quantity)
-            .map_err(TradingServiceError::Exchange)?;
 
         let incoming_change = result
             .order_changes()
@@ -660,8 +725,8 @@ impl TradingWorker {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side.to_string(),
             status: status.to_string(),
             kind: "LIMIT".to_string(),
@@ -683,71 +748,29 @@ impl TradingWorker {
 
         Self::persist_placement_result(
             &mut *connection,
-            &result,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        Ok(result)
+        Ok(())
     }
 
-    async fn place_market_order(
+    async fn persist_market_order(
         connection: &mut PgConnection,
-        staged_exchange: &mut Exchange,
+        context: TradingContext,
         command: PlaceMarketOrder,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
         let PlaceMarketOrder {
             client_order_id,
-            user_id,
             pair,
             request,
+            ..
         } = command;
-
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let user = users::find_by_id(&mut *connection, database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_market_order(user_id, &pair, request)
-            .map_err(TradingServiceError::Exchange)?;
 
         let (side, quantity, max_quote_amount_atomic) = match request {
             MarketOrderRequest::Buy {
@@ -792,8 +815,8 @@ impl TradingWorker {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side_name.to_string(),
             status: order_status_name(incoming_change.status()).to_string(),
             kind: "MARKET".to_string(),
@@ -815,74 +838,32 @@ impl TradingWorker {
 
         Self::persist_placement_result(
             &mut *connection,
-            &result,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        Ok(result)
+        Ok(())
     }
 
-    async fn place_stop_limit_order(
+    async fn persist_stop_limit_order(
         connection: &mut PgConnection,
-        staged_exchange: &mut Exchange,
+        context: TradingContext,
         command: PlaceStopLimitOrder,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
         let PlaceStopLimitOrder {
             client_order_id,
-            user_id,
             pair,
             side,
             quantity,
             stop_price,
             limit_price,
+            ..
         } = command;
-
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let user = users::find_by_id(&mut *connection, database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_stop_limit_order(user_id, &pair, side, stop_price, limit_price, quantity)
-            .map_err(TradingServiceError::Exchange)?;
 
         let incoming_change = result
             .order_changes()
@@ -909,8 +890,8 @@ impl TradingWorker {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side_name.to_string(),
             status: "PENDING_TRIGGER".to_string(),
             kind: "STOP_LIMIT".to_string(),
@@ -930,70 +911,24 @@ impl TradingWorker {
 
         Self::persist_placement_result(
             &mut *connection,
-            &result,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        Ok(result)
+        Ok(())
     }
 
-    async fn cancel_order(
+    async fn persist_cancellation(
         connection: &mut PgConnection,
-        staged_exchange: &mut Exchange,
+        context: TradingContext,
         command: CancelOrder,
-    ) -> Result<OrderCancellationResult, TradingServiceError> {
-        let CancelOrder {
-            user_id,
-            pair,
-            order_id,
-        } = command;
-
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let user = users::find_by_id(&mut *connection, database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .cancel_order(user_id, &pair, order_id)
-            .map_err(TradingServiceError::Exchange)?;
+        result: &OrderCancellationResult,
+    ) -> Result<(), TradingServiceError> {
+        let CancelOrder { pair, order_id, .. } = command;
 
         let change = result.order_change();
 
@@ -1028,9 +963,9 @@ impl TradingWorker {
                 .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
             let asset_id = if movement.asset() == pair.base() {
-                base_asset.id
+                context.base_asset_id
             } else if movement.asset() == pair.quote() {
-                quote_asset.id
+                context.quote_asset_id
             } else {
                 return Err(TradingServiceError::UnexpectedEngineOutput);
             };
@@ -1067,9 +1002,9 @@ impl TradingWorker {
                 .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
             let asset_id = if snapshot.asset() == pair.base() {
-                base_asset.id
+                context.base_asset_id
             } else if snapshot.asset() == pair.quote() {
-                quote_asset.id
+                context.quote_asset_id
             } else {
                 return Err(TradingServiceError::UnexpectedEngineOutput);
             };
@@ -1085,7 +1020,7 @@ impl TradingWorker {
             .map_err(TradingServiceError::Database)?;
         }
 
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -1151,39 +1086,6 @@ mod tests {
             second_result,
             Err(TradingServiceError::UserDisabled)
         ));
-    }
-
-    fn apply_command(
-        exchange: &mut Exchange,
-        command: &EngineCommand,
-    ) -> Result<EngineResult, ExchangeError> {
-        match command {
-            EngineCommand::Limit(order) => exchange
-                .place_limit_order(
-                    order.user_id,
-                    &order.pair,
-                    order.side,
-                    order.price,
-                    order.quantity,
-                )
-                .map(EngineResult::Placed),
-            EngineCommand::Market(order) => exchange
-                .place_market_order(order.user_id, &order.pair, order.request)
-                .map(EngineResult::Placed),
-            EngineCommand::StopLimit(order) => exchange
-                .place_stop_limit_order(
-                    order.user_id,
-                    &order.pair,
-                    order.side,
-                    order.stop_price,
-                    order.limit_price,
-                    order.quantity,
-                )
-                .map(EngineResult::Placed),
-            EngineCommand::Cancel(cancel) => exchange
-                .cancel_order(cancel.user_id, &cancel.pair, cancel.order_id)
-                .map(EngineResult::Cancelled),
-        }
     }
 
     #[test]
@@ -1272,10 +1174,10 @@ mod tests {
             let (decoded_sequence, decoded_command) = decode_command(&json).unwrap();
             assert_eq!(decoded_sequence, sequence);
 
-            let result = apply_command(&mut first, command);
+            let result = command.apply(&mut first);
             assert_eq!(
                 result,
-                apply_command(&mut second, &decoded_command),
+                decoded_command.apply(&mut second),
                 "command {sequence}"
             );
 

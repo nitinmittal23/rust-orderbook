@@ -1,40 +1,305 @@
 use chrono::Utc;
-use sqlx::{PgConnection, PgPool, types::BigDecimal};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::Mutex;
+use sqlx::{
+    Acquire, FromRow, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
+    types::BigDecimal,
+};
+use std::{
+    collections::HashMap,
+    num::NonZeroU64,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 use crate::{
-    accounting::ledger::BalanceMovementReason,
-    application::balance_mapping::{delta_to_big_decimal, movement_type},
+    accounting::ledger::{BalanceMovementReason, BalanceSnapshot},
+    api::order_receipt::ReceiptContext,
+    application::{
+        admin::{AdminService, AdminServiceError, CreateAsset, CreateMarket, DepositFunds},
+        balance_mapping::{delta_to_big_decimal, movement_type},
+        command_record::{CommandRecordError, decode_command, encode_command},
+        user::{self, CreateUser, UserServiceError},
+    },
     domain::{
         order::{OrderStatus, Side},
         pair::TradingPair,
         primitives::{OrderId, Price, Quantity, UserId},
     },
     exchange::{
-        Exchange, ExchangeError, MarketOrderRequest, OrderCancellationResult, OrderPlacementResult,
+        Exchange, ExchangeChanges, ExchangeError, MarketOrderRequest, OrderCancellationResult,
+        OrderPlacementResult, PreparedTrade,
     },
     persistence::postgres::{
-        assets,
+        assets::AssetRecord,
         balance_movements::{self, BalanceMovementInsert},
-        balances,
-        markets::{self, MarketStateUpdate},
+        balances::{self, BalanceWrite},
+        command_journal,
+        deposits::DepositRecord,
+        markets::{self, MarketRecord, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
-        users,
+        users::UserRecord,
     },
 };
 
 #[derive(Clone)]
+pub struct PlaceLimitOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub side: Side,
+    pub quantity: Quantity,
+    pub price: Price,
+}
+
+#[derive(Clone)]
+pub struct PlaceMarketOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub request: MarketOrderRequest,
+}
+
+#[derive(Clone)]
+pub struct PlaceStopLimitOrder {
+    pub client_order_id: String,
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub side: Side,
+    pub quantity: Quantity,
+    pub stop_price: Price,
+    pub limit_price: Price,
+}
+
+#[derive(Clone)]
+pub struct CancelOrder {
+    pub user_id: UserId,
+    pub pair: TradingPair,
+    pub order_id: OrderId,
+}
+
+#[derive(Clone)]
+pub enum EngineCommand {
+    Limit(PlaceLimitOrder),
+    Market(PlaceMarketOrder),
+    StopLimit(PlaceStopLimitOrder),
+    Cancel(CancelOrder),
+    Deposit(DepositFunds),
+    CreateAsset(CreateAsset),
+    CreateMarket(CreateMarket),
+    CreateUser(CreateUser),
+}
+
+impl EngineCommand {
+    fn client_order_key(&self) -> Option<(UserId, &str)> {
+        let (user, _, client_order_id) = self.order_details()?;
+        Some((user, client_order_id?))
+    }
+
+    fn order_details(&self) -> Option<(UserId, &TradingPair, Option<&str>)> {
+        match self {
+            Self::Limit(order) => Some((order.user_id, &order.pair, Some(&order.client_order_id))),
+            Self::Market(order) => Some((order.user_id, &order.pair, Some(&order.client_order_id))),
+            Self::StopLimit(order) => {
+                Some((order.user_id, &order.pair, Some(&order.client_order_id)))
+            }
+            Self::Cancel(order) => Some((order.user_id, &order.pair, None)),
+            Self::Deposit(_)
+            | Self::CreateAsset(_)
+            | Self::CreateMarket(_)
+            | Self::CreateUser(_) => None,
+        }
+    }
+
+    fn prepare<'a>(
+        &self,
+        exchange: &'a mut Exchange,
+    ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
+        match self {
+            Self::Limit(order) => exchange
+                .prepare_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.price,
+                    order.quantity,
+                )
+                .map(|trade| trade.map_result(EngineResult::Placed)),
+            Self::Market(order) => exchange
+                .prepare_market_order(order.user_id, &order.pair, order.request)
+                .map(|trade| trade.map_result(EngineResult::Placed)),
+            Self::StopLimit(order) => exchange
+                .prepare_stop_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.stop_price,
+                    order.limit_price,
+                    order.quantity,
+                )
+                .map(|trade| trade.map_result(EngineResult::Placed)),
+            Self::Cancel(cancel) => exchange
+                .prepare_cancellation(cancel.user_id, &cancel.pair, cancel.order_id)
+                .map(|trade| trade.map_result(EngineResult::Cancelled)),
+            Self::Deposit(_)
+            | Self::CreateAsset(_)
+            | Self::CreateMarket(_)
+            | Self::CreateUser(_) => {
+                return Err(TradingServiceError::UnexpectedEngineOutput);
+            }
+        }
+        .map_err(TradingServiceError::Exchange)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EngineResult {
+    Placed(OrderPlacementResult),
+    Cancelled(OrderCancellationResult),
+    Deposited(DepositRecord),
+    AssetCreated(AssetRecord),
+    MarketCreated(MarketRecord),
+    UserCreated(UserRecord),
+}
+
+impl EngineResult {
+    pub fn into_placement(self) -> Result<OrderPlacementResult, TradingServiceError> {
+        match self {
+            Self::Placed(result) => Ok(result),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_cancellation(self) -> Result<OrderCancellationResult, TradingServiceError> {
+        match self {
+            Self::Cancelled(result) => Ok(result),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_deposit(self) -> Result<DepositRecord, TradingServiceError> {
+        match self {
+            Self::Deposited(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_asset(self) -> Result<AssetRecord, TradingServiceError> {
+        match self {
+            Self::AssetCreated(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_market(self) -> Result<MarketRecord, TradingServiceError> {
+        match self {
+            Self::MarketCreated(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_user(self) -> Result<UserRecord, TradingServiceError> {
+        match self {
+            Self::UserCreated(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+}
+
+const COMMAND_QUEUE_CAPACITY: usize = 256;
+const JOURNAL_BATCH_SIZE: usize = 32;
+
+struct QueuedCommand {
+    enqueued_at: Instant,
+    request: Option<(i64, Uuid)>,
+    sequence: i64,
+    command: EngineCommand,
+    reply: oneshot::Sender<Result<EngineResult, TradingServiceError>>,
+}
+
+struct JournaledCommand {
+    committed_at: Instant,
+    entry: QueuedCommand,
+}
+
+#[derive(Clone)]
 pub struct TradingService {
+    commands: mpsc::Sender<QueuedCommand>,
+    last_command_sequence: Arc<Mutex<i64>>,
+}
+
+struct TradingContext {
+    user_id: i64,
+    base_asset_id: i64,
+    quote_asset_id: i64,
+    market_id: i64,
+}
+
+// The database writes only need the command, its validated IDs, and the matching result.
+struct OrderSettlement {
+    context: TradingContext,
+    command: EngineCommand,
+    result: EngineResult,
+}
+
+type CommandOutcome = Result<EngineResult, TradingServiceError>;
+
+struct SettlementRequest {
+    sequence: i64,
+    work: SettlementWork,
+    reply: oneshot::Sender<SettlementOutcomes>,
+}
+
+struct SettlementOutcomes {
+    first: CommandOutcome,
+    second: Option<CommandOutcome>,
+}
+
+struct FollowingOrder {
+    sequence: i64,
+    preparation: OrderPreparation,
+    receipt: Option<ReceiptContext>,
+}
+
+struct PendingOrder {
+    changes: ExchangeChanges,
+    settlement: OrderSettlement,
+}
+
+type OrderPreparation = Result<PendingOrder, TradingServiceError>;
+type SettledOrder = Result<(ExchangeChanges, EngineResult), TradingServiceError>;
+
+struct BufferedCommand {
+    command: JournaledCommand,
+    prepared: Option<OrderPreparation>,
+}
+
+enum SettlementWork {
+    Orders {
+        first: OrderPreparation,
+        first_receipt: Option<ReceiptContext>,
+        second: Option<Box<FollowingOrder>>,
+    },
+    Administration {
+        exchange: OwnedMutexGuard<Exchange>,
+        command: EngineCommand,
+    },
+}
+
+struct TradingWorker {
     exchange: Arc<Mutex<Exchange>>,
-    db: PgPool,
+    connection: PoolConnection<Postgres>,
 }
 
 #[derive(Debug)]
 pub enum TradingServiceError {
     Exchange(ExchangeError),
+    Admin(AdminServiceError),
+    User(UserServiceError),
     Database(sqlx::Error),
     UnknownUser,
     UserDisabled,
@@ -42,10 +307,62 @@ pub enum TradingServiceError {
     UnknownQuoteAsset,
     UnknownMarket,
     MarketDisabled,
+    DuplicateClientOrderId,
+    DuplicateRequestId,
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
+    CommandSequenceExhausted,
+    JournalEncode(serde_json::Error),
+    JournalDecode(CommandRecordError),
+    JournalSequenceMismatch,
+    WorkerUnavailable,
     BaseAssetDisabled,
     QuoteAssetDisabled,
+}
+
+impl TradingServiceError {
+    fn is_command_rejection(&self) -> bool {
+        match self {
+            Self::User(UserServiceError::EmailAlreadyExists) => true,
+            Self::Admin(
+                AdminServiceError::InvalidAssetName
+                | AdminServiceError::UnknownBaseAsset
+                | AdminServiceError::UnknownQuoteAsset
+                | AdminServiceError::BaseAssetDisabled
+                | AdminServiceError::QuoteAssetDisabled
+                | AdminServiceError::Exchange(
+                    ExchangeError::AssetAlreadyRegistered
+                    | ExchangeError::MarketAlreadyExists
+                    | ExchangeError::MarketCreation(_)
+                    | ExchangeError::UnknownBaseAsset
+                    | ExchangeError::UnknownQuoteAsset,
+                )
+                | AdminServiceError::UnknownUser
+                | AdminServiceError::UserDisabled
+                | AdminServiceError::UnknownAsset
+                | AdminServiceError::AssetDisabled
+                | AdminServiceError::IdentifierOutOfRange
+                | AdminServiceError::InvalidDepositReference
+                | AdminServiceError::DepositReferenceConflict
+                | AdminServiceError::Exchange(ExchangeError::Ledger(_)),
+            ) => true,
+            Self::Exchange(
+                ExchangeError::SettlementInvariantViolation | ExchangeError::OrderIdExhausted,
+            ) => false,
+            Self::Exchange(_)
+            | Self::UnknownUser
+            | Self::UserDisabled
+            | Self::UnknownBaseAsset
+            | Self::UnknownQuoteAsset
+            | Self::UnknownMarket
+            | Self::MarketDisabled
+            | Self::DuplicateClientOrderId
+            | Self::IdentifierOutOfRange
+            | Self::BaseAssetDisabled
+            | Self::QuoteAssetDisabled => true,
+            _ => false,
+        }
+    }
 }
 
 fn order_status_name(status: OrderStatus) -> &'static str {
@@ -59,9 +376,867 @@ fn order_status_name(status: OrderStatus) -> &'static str {
     }
 }
 
+fn record_stage_duration(stage: &'static str, elapsed: Duration) {
+    metrics::histogram!("orderbook_trading_stage_seconds", "stage" => stage)
+        .record(elapsed.as_secs_f64());
+}
+
 impl TradingService {
-    pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
-        Self { exchange, db }
+    pub async fn start(
+        exchange: Arc<Mutex<Exchange>>,
+        db: &PgPool,
+        matcher_connection: PoolConnection<Postgres>,
+        writer_connection: PoolConnection<Postgres>,
+    ) -> Result<(Self, JoinHandle<Result<(), TradingServiceError>>), TradingServiceError> {
+        let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+        let (journaled, ready) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+        let (settlements, pending_settlements) = mpsc::channel(1);
+        let validation_connection = db.acquire().await.map_err(TradingServiceError::Database)?;
+        let mut worker = TradingWorker {
+            exchange,
+            connection: matcher_connection,
+        };
+        let last_sequence = worker.recover().await?;
+        let TradingWorker {
+            exchange,
+            connection,
+        } = worker;
+        let task = tokio::spawn(async move {
+            tokio::try_join!(
+                write_journal(writer_connection, receiver, journaled),
+                TradingWorker::run_matcher(
+                    exchange.clone(),
+                    validation_connection,
+                    ready,
+                    settlements
+                ),
+                TradingWorker::run_settlement(exchange, connection, pending_settlements),
+            )?;
+            Ok(())
+        });
+
+        Ok((
+            Self {
+                commands,
+                last_command_sequence: Arc::new(Mutex::new(last_sequence)),
+            },
+            task,
+        ))
+    }
+
+    pub async fn execute(
+        &self,
+        command: EngineCommand,
+    ) -> Result<EngineResult, TradingServiceError> {
+        self.execute_with_request_id(command, None).await
+    }
+
+    pub(crate) async fn execute_with_request_id(
+        &self,
+        command: EngineCommand,
+        request_id: Option<Uuid>,
+    ) -> Result<EngineResult, TradingServiceError> {
+        let request = if let Some(request_id) = request_id {
+            let (user, _, _) = command
+                .order_details()
+                .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
+            let user_id = i64::try_from(user.value())
+                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+            Some((user_id, request_id))
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let (reply, response) = oneshot::channel();
+
+        {
+            // Keep assigning a number and sending in order across HTTP requests.
+            let mut last_sequence = self.last_command_sequence.lock().await;
+            let slot = self
+                .commands
+                .reserve()
+                .await
+                .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+            let sequence = last_sequence
+                .checked_add(1)
+                .ok_or(TradingServiceError::CommandSequenceExhausted)?;
+
+            *last_sequence = sequence;
+            slot.send(QueuedCommand {
+                enqueued_at: Instant::now(),
+                request,
+                sequence,
+                command,
+                reply,
+            });
+        }
+
+        let result = response.await;
+        record_stage_duration("command", started.elapsed());
+        result.map_err(|_| TradingServiceError::WorkerUnavailable)?
+    }
+}
+
+async fn write_journal(
+    mut connection: PoolConnection<Postgres>,
+    mut commands: mpsc::Receiver<QueuedCommand>,
+    journaled: mpsc::Sender<JournaledCommand>,
+) -> Result<(), TradingServiceError> {
+    let mut batch = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut sequences = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut records = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut user_ids = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut request_ids = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+
+    while commands.recv_many(&mut batch, JOURNAL_BATCH_SIZE).await != 0 {
+        let started = Instant::now();
+        for entry in &batch {
+            record_stage_duration("journal_queue", started.duration_since(entry.enqueued_at));
+            let number = u64::try_from(entry.sequence)
+                .ok()
+                .and_then(NonZeroU64::new)
+                .ok_or(TradingServiceError::JournalSequenceMismatch)?;
+            sequences.push(entry.sequence);
+            user_ids.push(entry.request.map(|(user, _)| user));
+            request_ids.push(entry.request.map(|(_, id)| id));
+            records.push(
+                encode_command(number, &entry.command)
+                    .map_err(TradingServiceError::JournalEncode)?,
+            );
+        }
+        let written = command_journal::append_batch(
+            &mut connection,
+            &sequences,
+            &records,
+            &user_ids,
+            &request_ids,
+        )
+        .await;
+        let committed_at = Instant::now();
+        record_stage_duration("journal_batch", committed_at.duration_since(started));
+        let mut written = written.map_err(TradingServiceError::Database)?;
+        written.sort_unstable();
+        sequences.clear();
+        records.clear();
+        user_ids.clear();
+        request_ids.clear();
+
+        // The insert commits before the matcher can see any command in this batch.
+        for entry in batch.drain(..) {
+            if written.binary_search(&entry.sequence).is_err() {
+                let _ = entry
+                    .reply
+                    .send(Err(TradingServiceError::DuplicateRequestId));
+                continue;
+            }
+            journaled
+                .send(JournaledCommand {
+                    committed_at,
+                    entry,
+                })
+                .await
+                .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+        }
+    }
+
+    Ok(())
+}
+
+impl TradingWorker {
+    async fn recover(&mut self) -> Result<i64, TradingServiceError> {
+        let pending = command_journal::pending(&mut self.connection)
+            .await
+            .map_err(TradingServiceError::Database)?;
+
+        for (sequence, json, tracked) in pending {
+            let (number, command) =
+                decode_command(&json).map_err(TradingServiceError::JournalDecode)?;
+            if i64::try_from(number.get()) != Ok(sequence) {
+                return Err(TradingServiceError::JournalSequenceMismatch);
+            }
+            let mut exchange = self.exchange.lock().await;
+            let receipt = tracked
+                .then(|| ReceiptContext::capture(&command, &exchange))
+                .flatten();
+            let _outcome = Self::process(
+                &mut self.connection,
+                &mut exchange,
+                sequence,
+                command,
+                receipt,
+            )
+            .await?;
+        }
+
+        command_journal::last_sequence(&mut self.connection)
+            .await
+            .map_err(TradingServiceError::Database)
+    }
+
+    async fn run_matcher(
+        exchange: Arc<Mutex<Exchange>>,
+        mut validation: PoolConnection<Postgres>,
+        mut commands: mpsc::Receiver<JournaledCommand>,
+        settlements: mpsc::Sender<SettlementRequest>,
+    ) -> Result<(), TradingServiceError> {
+        // The API reads the committed exchange. Only the matcher uses this working copy.
+        let mut working = exchange.lock().await.clone();
+        let mut buffered = None::<BufferedCommand>;
+
+        loop {
+            let (current, prepared) = match buffered.take() {
+                Some(BufferedCommand { command, prepared }) => (command, prepared),
+                None => {
+                    let Some(command) = commands.recv().await else {
+                        break;
+                    };
+                    record_stage_duration("matcher_queue", command.committed_at.elapsed());
+                    (command, None)
+                }
+            };
+            let QueuedCommand {
+                sequence,
+                command,
+                request,
+                reply,
+                ..
+            } = current.entry;
+
+            let result = if command.order_details().is_some() {
+                let first_receipt =
+                    request.and_then(|_| ReceiptContext::capture(&command, &working));
+                let pending = match prepared {
+                    Some(pending) => pending,
+                    None => Self::stage_order(&mut validation, &mut working, command, false).await,
+                };
+                let advanced = pending.is_ok();
+                let pending_key = pending
+                    .as_ref()
+                    .ok()
+                    .and_then(|order| order.settlement.command.client_order_key())
+                    .map(|(user, id)| (user, id.to_owned()));
+
+                let ready = commands.try_recv().ok();
+                let pending_key = pending_key.as_ref().map(|(user, id)| (*user, id.as_str()));
+                let mut following = None;
+                let mut following_advanced = false;
+                if let Some(next) = ready {
+                    record_stage_duration("matcher_queue", next.committed_at.elapsed());
+                    if next.entry.command.order_details().is_some() {
+                        let pending_duplicate = pending_key.is_some()
+                            && next.entry.command.client_order_key() == pending_key;
+                        let preparation = Self::stage_order(
+                            &mut validation,
+                            &mut working,
+                            next.entry.command.clone(),
+                            pending_duplicate,
+                        )
+                        .await;
+                        following_advanced = preparation.is_ok();
+                        following = Some(Box::new(FollowingOrder {
+                            sequence: next.entry.sequence,
+                            preparation,
+                            receipt: next.entry.request.and_then(|_| {
+                                ReceiptContext::capture(&next.entry.command, &working)
+                            }),
+                        }));
+                    }
+                    buffered = Some(BufferedCommand {
+                        command: next,
+                        prepared: None,
+                    });
+                }
+
+                let batched = following.is_some();
+                let confirmation = Self::submit_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Orders {
+                        first: pending,
+                        first_receipt,
+                        second: following,
+                    },
+                )
+                .await?;
+                let confirmed = if batched || buffered.is_some() {
+                    confirmation
+                        .await
+                        .map_err(|_| TradingServiceError::WorkerUnavailable)?
+                } else {
+                    let (outcomes, next) = Self::wait_with_lookahead(
+                        confirmation,
+                        &mut commands,
+                        &mut validation,
+                        &mut working,
+                        pending_key,
+                    )
+                    .await?;
+                    buffered = next;
+                    outcomes
+                };
+
+                if (advanced && confirmed.first.is_err())
+                    || (following_advanced && confirmed.second.as_ref().is_some_and(Result::is_err))
+                {
+                    working = exchange.lock().await.clone();
+                    if let Some(next) = &mut buffered {
+                        next.prepared = None;
+                    }
+                }
+                if let Some(second) = confirmed.second {
+                    let next = buffered
+                        .take()
+                        .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
+                    let _ = reply.send(confirmed.first);
+                    let _ = next.command.entry.reply.send(second);
+                    continue;
+                }
+                confirmed.first
+            } else {
+                let live = exchange.clone().lock_owned().await;
+                let confirmation = Self::submit_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Administration {
+                        exchange: live,
+                        command,
+                    },
+                )
+                .await?;
+                let result = confirmation
+                    .await
+                    .map_err(|_| TradingServiceError::WorkerUnavailable)?
+                    .first;
+                if result.is_ok() {
+                    working = exchange.lock().await.clone();
+                }
+                result
+            };
+
+            // A caller can disconnect while its command is being processed.
+            let _ = reply.send(result);
+        }
+        Ok(())
+    }
+
+    async fn stage_order(
+        validation: &mut PgConnection,
+        working: &mut Exchange,
+        command: EngineCommand,
+        pending_duplicate: bool,
+    ) -> OrderPreparation {
+        let (changes, settlement) =
+            Self::prepare_order(validation, working, command, pending_duplicate).await?;
+        let changes = changes.detach();
+        changes.clone().publish(working);
+        Ok(PendingOrder {
+            changes,
+            settlement,
+        })
+    }
+
+    async fn wait_with_lookahead(
+        mut confirmation: oneshot::Receiver<SettlementOutcomes>,
+        commands: &mut mpsc::Receiver<JournaledCommand>,
+        validation: &mut PgConnection,
+        working: &mut Exchange,
+        pending_key: Option<(UserId, &str)>,
+    ) -> Result<(SettlementOutcomes, Option<BufferedCommand>), TradingServiceError> {
+        let next = tokio::select! {
+            biased;
+            result = &mut confirmation =>
+                return Ok((result.map_err(|_| TradingServiceError::WorkerUnavailable)?, None)),
+            next = commands.recv() => next,
+        };
+
+        let Some(command) = next else {
+            return Ok((
+                confirmation
+                    .await
+                    .map_err(|_| TradingServiceError::WorkerUnavailable)?,
+                None,
+            ));
+        };
+        record_stage_duration("matcher_queue", command.committed_at.elapsed());
+
+        let (result, prepared) = if command.entry.command.order_details().is_some() {
+            let pending_duplicate =
+                pending_key.is_some() && command.entry.command.client_order_key() == pending_key;
+            tokio::select! {
+                biased;
+                result = &mut confirmation => (result, None),
+                prepared = Self::stage_order(validation, working, command.entry.command.clone(), pending_duplicate) => {
+                    metrics::counter!("orderbook_trading_lookahead_total").increment(1);
+                    (confirmation.await, Some(prepared))
+                }
+            }
+        } else {
+            // Configuration and balance deposits keep their place in the stream and act as a barrier.
+            (confirmation.await, None)
+        };
+
+        Ok((
+            result.map_err(|_| TradingServiceError::WorkerUnavailable)?,
+            Some(BufferedCommand { command, prepared }),
+        ))
+    }
+
+    async fn submit_settlement(
+        queue: &mpsc::Sender<SettlementRequest>,
+        sequence: i64,
+        work: SettlementWork,
+    ) -> Result<oneshot::Receiver<SettlementOutcomes>, TradingServiceError> {
+        let (reply, confirmation) = oneshot::channel();
+        queue
+            .send(SettlementRequest {
+                sequence,
+                work,
+                reply,
+            })
+            .await
+            .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+        Ok(confirmation)
+    }
+
+    async fn run_settlement(
+        exchange: Arc<Mutex<Exchange>>,
+        mut connection: PoolConnection<Postgres>,
+        mut requests: mpsc::Receiver<SettlementRequest>,
+    ) -> Result<(), TradingServiceError> {
+        while let Some(SettlementRequest {
+            sequence,
+            work,
+            reply,
+        }) = requests.recv().await
+        {
+            let outcomes = match work {
+                SettlementWork::Orders {
+                    first,
+                    first_receipt,
+                    second,
+                } => {
+                    let (first, second) = Self::settle_orders(
+                        &mut connection,
+                        sequence,
+                        first,
+                        first_receipt,
+                        second,
+                    )
+                    .await?;
+                    let mut live = exchange.lock().await;
+                    SettlementOutcomes {
+                        first: first.map(|(changes, result)| {
+                            changes.publish(&mut live);
+                            result
+                        }),
+                        second: second.map(|outcome| {
+                            outcome.map(|(changes, result)| {
+                                changes.publish(&mut live);
+                                result
+                            })
+                        }),
+                    }
+                }
+                SettlementWork::Administration {
+                    mut exchange,
+                    command,
+                } => SettlementOutcomes {
+                    first: Self::process(&mut connection, &mut exchange, sequence, command, None)
+                        .await?,
+                    second: None,
+                },
+            };
+            let _ = reply.send(outcomes);
+        }
+        Ok(())
+    }
+
+    async fn settle_orders(
+        connection: &mut PgConnection,
+        sequence: i64,
+        first: OrderPreparation,
+        first_receipt: Option<ReceiptContext>,
+        second: Option<Box<FollowingOrder>>,
+    ) -> Result<(SettledOrder, Option<SettledOrder>), TradingServiceError> {
+        let mut transaction = connection
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let first_advanced = first.is_ok();
+        let first = Self::save_order(&mut transaction, sequence, first).await?;
+        let second = match second {
+            // An order prepared against a change that failed to save must be recalculated.
+            Some(next) if !first_advanced || first.is_ok() => {
+                let outcome =
+                    Self::save_order(&mut transaction, next.sequence, next.preparation).await?;
+                Some((next.sequence, outcome, next.receipt))
+            }
+            _ => None,
+        };
+        let started = Instant::now();
+        Self::checkpoint_order(&mut transaction, sequence, &first, first_receipt).await?;
+        let second = if let Some((sequence, outcome, receipt)) = second {
+            Self::checkpoint_order(&mut transaction, sequence, &outcome, receipt).await?;
+            Some(outcome)
+        } else {
+            None
+        };
+        transaction
+            .commit()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        record_stage_duration("commit_and_checkpoint", started.elapsed());
+        metrics::histogram!("orderbook_settlement_batch_size").record(if second.is_some() {
+            2.0
+        } else {
+            1.0
+        });
+        Ok((first, second))
+    }
+
+    async fn save_order(
+        transaction: &mut Transaction<'_, Postgres>,
+        sequence: i64,
+        order: OrderPreparation,
+    ) -> Result<SettledOrder, TradingServiceError> {
+        metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
+        match order {
+            Ok(PendingOrder {
+                changes,
+                settlement,
+            }) => {
+                let mut attempt = transaction
+                    .begin()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                let persisted = Self::persist_order_settlement(attempt.as_mut(), settlement).await;
+                Ok(Self::finish_attempt(attempt, persisted)
+                    .await?
+                    .map(|result| (changes, result)))
+            }
+            Err(error) if error.is_command_rejection() => Ok(Err(error)),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn checkpoint_order(
+        connection: &mut PgConnection,
+        sequence: i64,
+        outcome: &SettledOrder,
+        receipt: Option<ReceiptContext>,
+    ) -> Result<(), TradingServiceError> {
+        let receipt =
+            receipt.map(|receipt| receipt.render(outcome.as_ref().map(|(_, result)| result)));
+        command_journal::finish(connection, sequence, outcome.is_ok(), receipt)
+            .await
+            .map_err(TradingServiceError::Database)
+    }
+
+    async fn process(
+        connection: &mut PgConnection,
+        exchange: &mut Exchange,
+        sequence: i64,
+        command: EngineCommand,
+        receipt: Option<ReceiptContext>,
+    ) -> Result<Result<EngineResult, TradingServiceError>, TradingServiceError> {
+        metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
+
+        let mut transaction = connection
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let mut attempt = transaction
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let outcome = Self::dispatch(attempt.as_mut(), exchange, command).await;
+        let outcome = Self::finish_attempt(attempt, outcome).await?;
+        let receipt = receipt
+            .map(|receipt| receipt.render(outcome.as_ref().map(|prepared| prepared.result())));
+        Self::commit_outcome(transaction, sequence, outcome.is_ok(), receipt).await?;
+        Ok(outcome.map(PreparedTrade::publish))
+    }
+
+    async fn finish_attempt<T>(
+        attempt: Transaction<'_, Postgres>,
+        outcome: Result<T, TradingServiceError>,
+    ) -> Result<Result<T, TradingServiceError>, TradingServiceError> {
+        // A rejected command rolls back its writes while the outer transaction records the rejection.
+        match outcome {
+            Ok(result) => {
+                attempt
+                    .commit()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                Ok(Ok(result))
+            }
+            Err(error) if error.is_command_rejection() => {
+                attempt
+                    .rollback()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                Ok(Err(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn commit_outcome(
+        mut transaction: Transaction<'_, Postgres>,
+        sequence: i64,
+        applied: bool,
+        receipt: Option<(i32, String)>,
+    ) -> Result<(), TradingServiceError> {
+        let started = Instant::now();
+        command_journal::finish(transaction.as_mut(), sequence, applied, receipt)
+            .await
+            .map_err(TradingServiceError::Database)?;
+        transaction
+            .commit()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        record_stage_duration("commit_and_checkpoint", started.elapsed());
+        Ok(())
+    }
+
+    async fn dispatch<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: EngineCommand,
+    ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
+        let command = match command {
+            EngineCommand::Deposit(deposit) => {
+                return AdminService::prepare_deposit(connection, exchange, deposit)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::Deposited))
+                    .map_err(TradingServiceError::Admin);
+            }
+            EngineCommand::CreateAsset(asset) => {
+                return AdminService::prepare_asset(connection, exchange, asset)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::AssetCreated))
+                    .map_err(TradingServiceError::Admin);
+            }
+            EngineCommand::CreateMarket(market) => {
+                return AdminService::prepare_market(connection, exchange, market)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::MarketCreated))
+                    .map_err(TradingServiceError::Admin);
+            }
+            EngineCommand::CreateUser(command) => {
+                let record = user::persist_user(connection, &command)
+                    .await
+                    .map_err(TradingServiceError::User)?;
+                return Ok(exchange.unchanged(EngineResult::UserCreated(record)));
+            }
+            order => order,
+        };
+        let (changes, settlement) =
+            Self::prepare_order(connection, exchange, command, false).await?;
+        let result = Self::persist_order_settlement(connection, settlement).await?;
+        Ok(changes.map_result(|()| result))
+    }
+
+    async fn prepare_order<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: EngineCommand,
+        pending_duplicate: bool,
+    ) -> Result<(PreparedTrade<'a, ()>, OrderSettlement), TradingServiceError> {
+        let (user_id, pair, client_order_id) = command
+            .order_details()
+            .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
+        let started = Instant::now();
+        let context = Self::load_trading_context(connection, user_id, pair, client_order_id).await;
+        record_stage_duration("validation", started.elapsed());
+        let context = context?;
+        if pending_duplicate {
+            return Err(TradingServiceError::DuplicateClientOrderId);
+        }
+
+        let started = Instant::now();
+        let trade = command.prepare(exchange);
+        record_stage_duration("matching", started.elapsed());
+        let (changes, result) = trade?.split_result();
+
+        Ok((
+            changes,
+            OrderSettlement {
+                context,
+                command,
+                result,
+            },
+        ))
+    }
+
+    async fn persist_order_settlement(
+        connection: &mut PgConnection,
+        settlement: OrderSettlement,
+    ) -> Result<EngineResult, TradingServiceError> {
+        let OrderSettlement {
+            context,
+            command,
+            result,
+        } = settlement;
+        let started = Instant::now();
+        let persisted = match (command, &result) {
+            (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
+                Self::persist_limit_order(connection, context, order, placement).await
+            }
+            (EngineCommand::Market(order), EngineResult::Placed(placement)) => {
+                Self::persist_market_order(connection, context, order, placement).await
+            }
+            (EngineCommand::StopLimit(order), EngineResult::Placed(placement)) => {
+                Self::persist_stop_limit_order(connection, context, order, placement).await
+            }
+            (EngineCommand::Cancel(cancel), EngineResult::Cancelled(cancellation)) => {
+                Self::persist_cancellation(connection, context, cancel, cancellation).await
+            }
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        };
+        record_stage_duration("settlement_writes", started.elapsed());
+        persisted?;
+
+        Ok(result)
+    }
+
+    async fn load_trading_context(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        pair: &TradingPair,
+        client_order_id: Option<&str>,
+    ) -> Result<TradingContext, TradingServiceError> {
+        let database_user_id = i64::try_from(user_id.value())
+            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+
+        #[derive(FromRow)]
+        struct TradingContextRow {
+            user_enabled: Option<bool>,
+            base_asset_id: Option<i64>,
+            base_enabled: Option<bool>,
+            quote_asset_id: Option<i64>,
+            quote_enabled: Option<bool>,
+            market_id: Option<i64>,
+            market_enabled: Option<bool>,
+            duplicate_client_order_id: bool,
+        }
+
+        // Keep a row even if a lookup fails so each check can return its existing error.
+        let row = sqlx::query_as::<_, TradingContextRow>(
+            r#"
+            SELECT
+                trader.enabled AS user_enabled,
+                base.id AS base_asset_id,
+                base.enabled AS base_enabled,
+                quote.id AS quote_asset_id,
+                quote.enabled AS quote_enabled,
+                market.id AS market_id,
+                market.enabled AS market_enabled,
+                EXISTS (
+                    SELECT 1 FROM orders
+                    WHERE user_id = requested.user_id
+                      AND client_order_id = requested.client_order_id
+                ) AS duplicate_client_order_id
+            FROM (VALUES ($1::BIGINT, $2::TEXT, $3::TEXT, $4::TEXT))
+                AS requested(user_id, base_symbol, quote_symbol, client_order_id)
+            LEFT JOIN users AS trader ON trader.id = requested.user_id
+            LEFT JOIN assets AS base ON base.symbol = requested.base_symbol
+            LEFT JOIN assets AS quote ON quote.symbol = requested.quote_symbol
+            LEFT JOIN markets AS market
+                ON market.base_asset_id = base.id AND market.quote_asset_id = quote.id
+            "#,
+        )
+        .bind(database_user_id)
+        .bind(pair.base().as_str())
+        .bind(pair.quote().as_str())
+        .bind(client_order_id)
+        .fetch_one(connection)
+        .await
+        .map_err(TradingServiceError::Database)?;
+
+        if !row.user_enabled.ok_or(TradingServiceError::UnknownUser)? {
+            return Err(TradingServiceError::UserDisabled);
+        }
+
+        let base_asset_id = row
+            .base_asset_id
+            .ok_or(TradingServiceError::UnknownBaseAsset)?;
+        if row.base_enabled != Some(true) {
+            return Err(TradingServiceError::BaseAssetDisabled);
+        }
+
+        let quote_asset_id = row
+            .quote_asset_id
+            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
+        if row.quote_enabled != Some(true) {
+            return Err(TradingServiceError::QuoteAssetDisabled);
+        }
+
+        let market_id = row.market_id.ok_or(TradingServiceError::UnknownMarket)?;
+        if row.market_enabled != Some(true) {
+            return Err(TradingServiceError::MarketDisabled);
+        }
+
+        if row.duplicate_client_order_id {
+            return Err(TradingServiceError::DuplicateClientOrderId);
+        }
+
+        Ok(TradingContext {
+            user_id: database_user_id,
+            base_asset_id,
+            quote_asset_id,
+            market_id,
+        })
+    }
+
+    async fn insert_new_order(
+        connection: &mut PgConnection,
+        order: &OrderInsert,
+    ) -> Result<(), TradingServiceError> {
+        orders::insert(connection, order)
+            .await
+            .map_err(|error| match &error {
+                sqlx::Error::Database(db_error)
+                    if db_error.is_unique_violation()
+                        && db_error.constraint() == Some("orders_user_client_id_unique") =>
+                {
+                    TradingServiceError::DuplicateClientOrderId
+                }
+                _ => TradingServiceError::Database(error),
+            })?;
+        Ok(())
+    }
+
+    async fn persist_balances(
+        connection: &mut PgConnection,
+        pair: &TradingPair,
+        base_asset_id: i64,
+        quote_asset_id: i64,
+        snapshots: &[BalanceSnapshot],
+    ) -> Result<(), TradingServiceError> {
+        let mut writes = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let user_id = i64::try_from(snapshot.user_id().value())
+                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+            let asset_id = if snapshot.asset() == pair.base() {
+                base_asset_id
+            } else if snapshot.asset() == pair.quote() {
+                quote_asset_id
+            } else {
+                return Err(TradingServiceError::UnexpectedEngineOutput);
+            };
+
+            writes.push(BalanceWrite {
+                user_id,
+                asset_id,
+                available: snapshot.available(),
+                locked: snapshot.locked(),
+            });
+        }
+
+        balances::upsert_batch(connection, &writes)
+            .await
+            .map_err(TradingServiceError::Database)
     }
 
     async fn persist_placement_result(
@@ -142,6 +1317,7 @@ impl TradingService {
         }
 
         let operation_id = Uuid::new_v4();
+        let mut movements = Vec::with_capacity(result.balance_movements().len());
 
         for movement in result.balance_movements() {
             let movement_user_id = i64::try_from(movement.user_id().value())
@@ -184,7 +1360,7 @@ impl TradingService {
                 }
             };
 
-            let movement_insert = BalanceMovementInsert {
+            movements.push(BalanceMovementInsert {
                 operation_id,
                 user_id: movement_user_id,
                 asset_id,
@@ -193,35 +1369,21 @@ impl TradingService {
                 movement_type: movement_type(movement.reason()).to_string(),
                 order_id,
                 trade_id,
-            };
-
-            balance_movements::insert(&mut *connection, &movement_insert)
-                .await
-                .map_err(TradingServiceError::Database)?;
+            });
         }
 
-        for snapshot in result.balance_snapshots() {
-            let snapshot_user_id = i64::try_from(snapshot.user_id().value())
-                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-            let asset_id = if snapshot.asset() == pair.base() {
-                base_asset_id
-            } else if snapshot.asset() == pair.quote() {
-                quote_asset_id
-            } else {
-                return Err(TradingServiceError::UnexpectedEngineOutput);
-            };
-
-            balances::upsert(
-                &mut *connection,
-                snapshot_user_id,
-                asset_id,
-                snapshot.available(),
-                snapshot.locked(),
-            )
+        balance_movements::insert_batch(connection, movements)
             .await
             .map_err(TradingServiceError::Database)?;
-        }
+
+        Self::persist_balances(
+            connection,
+            pair,
+            base_asset_id,
+            quote_asset_id,
+            result.balance_snapshots(),
+        )
+        .await?;
 
         let market_snapshot = result.market_snapshot();
 
@@ -251,66 +1413,20 @@ impl TradingService {
         Ok(())
     }
 
-    pub async fn place_limit_order(
-        &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        side: Side,
-        quantity: Quantity,
-        price: Price,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_limit_order(user_id, &pair, side, price, quantity)
-            .map_err(TradingServiceError::Exchange)?;
+    async fn persist_limit_order(
+        connection: &mut PgConnection,
+        context: TradingContext,
+        command: PlaceLimitOrder,
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
+        let PlaceLimitOrder {
+            client_order_id,
+            pair,
+            side,
+            quantity,
+            price,
+            ..
+        } = command;
 
         let incoming_change = result
             .order_changes()
@@ -341,8 +1457,8 @@ impl TradingService {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side.to_string(),
             status: status.to_string(),
             kind: "LIMIT".to_string(),
@@ -358,86 +1474,33 @@ impl TradingService {
             closed_at,
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
-            &result,
+            &mut *connection,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
-        Ok(result)
+        Ok(())
     }
 
-    pub async fn place_market_order(
-        &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        request: MarketOrderRequest,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_market_order(user_id, &pair, request)
-            .map_err(TradingServiceError::Exchange)?;
+    async fn persist_market_order(
+        connection: &mut PgConnection,
+        context: TradingContext,
+        command: PlaceMarketOrder,
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
+        let PlaceMarketOrder {
+            client_order_id,
+            pair,
+            request,
+            ..
+        } = command;
 
         let (side, quantity, max_quote_amount_atomic) = match request {
             MarketOrderRequest::Buy {
@@ -482,8 +1545,8 @@ impl TradingService {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side_name.to_string(),
             status: order_status_name(incoming_change.status()).to_string(),
             kind: "MARKET".to_string(),
@@ -499,89 +1562,36 @@ impl TradingService {
             closed_at: Some(Utc::now()),
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
-            &result,
+            &mut *connection,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
-        Ok(result)
+        Ok(())
     }
 
-    pub async fn place_stop_limit_order(
-        &self,
-        client_order_id: String,
-        user_id: UserId,
-        pair: TradingPair,
-        side: Side,
-        quantity: Quantity,
-        stop_price: Price,
-        limit_price: Price,
-    ) -> Result<OrderPlacementResult, TradingServiceError> {
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .place_stop_limit_order(user_id, &pair, side, stop_price, limit_price, quantity)
-            .map_err(TradingServiceError::Exchange)?;
+    async fn persist_stop_limit_order(
+        connection: &mut PgConnection,
+        context: TradingContext,
+        command: PlaceStopLimitOrder,
+        result: &OrderPlacementResult,
+    ) -> Result<(), TradingServiceError> {
+        let PlaceStopLimitOrder {
+            client_order_id,
+            pair,
+            side,
+            quantity,
+            stop_price,
+            limit_price,
+            ..
+        } = command;
 
         let incoming_change = result
             .order_changes()
@@ -608,8 +1618,8 @@ impl TradingService {
         let order_insert = OrderInsert {
             id: database_order_id,
             client_order_id,
-            market_id: market.id,
-            user_id: database_user_id,
+            market_id: context.market_id,
+            user_id: context.user_id,
             side: side_name.to_string(),
             status: "PENDING_TRIGGER".to_string(),
             kind: "STOP_LIMIT".to_string(),
@@ -623,85 +1633,28 @@ impl TradingService {
             closed_at: None,
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
-            &result,
+            &mut *connection,
+            result,
             &pair,
-            base_asset.id,
-            quote_asset.id,
-            market.id,
+            context.base_asset_id,
+            context.quote_asset_id,
+            context.market_id,
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
-        Ok(result)
+        Ok(())
     }
 
-    pub async fn cancel_order(
-        &self,
-        user_id: UserId,
-        pair: TradingPair,
-        order_id: OrderId,
-    ) -> Result<OrderCancellationResult, TradingServiceError> {
-        let database_user_id = i64::try_from(user_id.value())
-            .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
-
-        if !user.enabled {
-            return Err(TradingServiceError::UserDisabled);
-        }
-
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
-            return Err(TradingServiceError::BaseAssetDisabled);
-        }
-
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
-            return Err(TradingServiceError::QuoteAssetDisabled);
-        }
-
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
-            return Err(TradingServiceError::MarketDisabled);
-        }
-
-        let result = staged_exchange
-            .cancel_order(user_id, &pair, order_id)
-            .map_err(TradingServiceError::Exchange)?;
+    async fn persist_cancellation(
+        connection: &mut PgConnection,
+        context: TradingContext,
+        command: CancelOrder,
+        result: &OrderCancellationResult,
+    ) -> Result<(), TradingServiceError> {
+        let CancelOrder { pair, order_id, .. } = command;
 
         let change = result.order_change();
 
@@ -725,20 +1678,21 @@ impl TradingService {
             sequence_number,
         };
 
-        orders::update(transaction.as_mut(), &order_update)
+        orders::update(&mut *connection, &order_update)
             .await
             .map_err(TradingServiceError::Database)?;
 
         let operation_id = Uuid::new_v4();
+        let mut movements = Vec::with_capacity(result.balance_movements().len());
 
         for movement in result.balance_movements() {
             let movement_user_id = i64::try_from(movement.user_id().value())
                 .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
             let asset_id = if movement.asset() == pair.base() {
-                base_asset.id
+                context.base_asset_id
             } else if movement.asset() == pair.quote() {
-                quote_asset.id
+                context.quote_asset_id
             } else {
                 return Err(TradingServiceError::UnexpectedEngineOutput);
             };
@@ -754,7 +1708,7 @@ impl TradingService {
                 return Err(TradingServiceError::UnexpectedEngineOutput);
             }
 
-            let movement_insert = BalanceMovementInsert {
+            movements.push(BalanceMovementInsert {
                 operation_id,
                 user_id: movement_user_id,
                 asset_id,
@@ -763,42 +1717,224 @@ impl TradingService {
                 movement_type: movement_type(movement.reason()).to_string(),
                 order_id: Some(movement_order_id),
                 trade_id: None,
-            };
-
-            balance_movements::insert(transaction.as_mut(), &movement_insert)
-                .await
-                .map_err(TradingServiceError::Database)?;
+            });
         }
 
-        for snapshot in result.balance_snapshots() {
-            let snapshot_user_id = i64::try_from(snapshot.user_id().value())
-                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-            let asset_id = if snapshot.asset() == pair.base() {
-                base_asset.id
-            } else if snapshot.asset() == pair.quote() {
-                quote_asset.id
-            } else {
-                return Err(TradingServiceError::UnexpectedEngineOutput);
-            };
-
-            balances::upsert(
-                transaction.as_mut(),
-                snapshot_user_id,
-                asset_id,
-                snapshot.available(),
-                snapshot.locked(),
-            )
-            .await
-            .map_err(TradingServiceError::Database)?;
-        }
-
-        transaction
-            .commit()
+        balance_movements::insert_batch(connection, movements)
             .await
             .map_err(TradingServiceError::Database)?;
 
-        *live_exchange = staged_exchange;
-        Ok(result)
+        Self::persist_balances(
+            connection,
+            &pair,
+            context.base_asset_id,
+            context.quote_asset_id,
+            result.balance_snapshots(),
+        )
+        .await?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::command_record::{decode_command, encode_command};
+    use crate::domain::{
+        asset::{Asset, AssetSymbol},
+        primitives::AssetAmount,
+    };
+    use std::num::NonZeroU64;
+
+    #[tokio::test]
+    async fn queue_pairs_each_command_with_its_sequence_and_reply() {
+        let (commands, mut receiver) = mpsc::channel(1);
+        let service = TradingService {
+            commands,
+            last_command_sequence: Arc::new(Mutex::new(0)),
+        };
+        let other_request = service.clone();
+        let pair = TradingPair::new(
+            AssetSymbol::new("ETH").unwrap(),
+            AssetSymbol::new("USD").unwrap(),
+        )
+        .unwrap();
+        let cancel = |id| {
+            EngineCommand::Cancel(CancelOrder {
+                user_id: UserId::new(1),
+                pair: pair.clone(),
+                order_id: OrderId::new(id),
+            })
+        };
+
+        let (first_result, second_result, ()) = tokio::join!(
+            biased;
+            service.execute(cancel(42)),
+            other_request.execute(cancel(43)),
+            async {
+                let first = receiver.recv().await.unwrap();
+                assert_eq!(first.sequence, 1);
+                assert!(matches!(
+                    first.command,
+                    EngineCommand::Cancel(cancel) if cancel.order_id == OrderId::new(42)
+                ));
+
+                let second = receiver.recv().await.unwrap();
+                assert_eq!(second.sequence, 2);
+                assert!(matches!(
+                    second.command,
+                    EngineCommand::Cancel(cancel) if cancel.order_id == OrderId::new(43)
+                ));
+
+                assert!(second.reply.send(Err(TradingServiceError::UserDisabled)).is_ok());
+                assert!(first.reply.send(Err(TradingServiceError::UnknownUser)).is_ok());
+            }
+        );
+        assert!(matches!(
+            first_result,
+            Err(TradingServiceError::UnknownUser)
+        ));
+        assert!(matches!(
+            second_result,
+            Err(TradingServiceError::UserDisabled)
+        ));
+    }
+
+    #[test]
+    fn replaying_numbered_commands_produces_identical_matches_and_balances() {
+        let pair = TradingPair::new(
+            AssetSymbol::new("ETH").unwrap(),
+            AssetSymbol::new("USD").unwrap(),
+        )
+        .unwrap();
+        let seller = UserId::new(1);
+        let buyer = UserId::new(2);
+        let price = Price::new(100).unwrap();
+        let tick = Price::new(1).unwrap();
+
+        let initial_exchange = || {
+            let mut exchange = Exchange::new();
+            for symbol in [pair.base(), pair.quote()] {
+                exchange
+                    .register_asset(Asset::new(symbol.clone(), 0).unwrap())
+                    .unwrap();
+            }
+            exchange
+                .create_market(pair.clone(), tick, Quantity::new(1))
+                .unwrap();
+            exchange
+                .deposit(seller, pair.base(), AssetAmount::new(10))
+                .unwrap();
+            exchange
+                .deposit(buyer, pair.quote(), AssetAmount::new(1000))
+                .unwrap();
+            exchange
+        };
+
+        let cancel_first_order = || {
+            EngineCommand::Cancel(CancelOrder {
+                user_id: seller,
+                pair: pair.clone(),
+                order_id: OrderId::new(1),
+            })
+        };
+        let commands = [
+            (
+                1,
+                EngineCommand::Limit(PlaceLimitOrder {
+                    client_order_id: "sell".into(),
+                    user_id: seller,
+                    pair: pair.clone(),
+                    side: Side::Sell,
+                    quantity: Quantity::new(3),
+                    price,
+                }),
+            ),
+            (
+                2,
+                EngineCommand::Market(PlaceMarketOrder {
+                    client_order_id: "buy".into(),
+                    user_id: buyer,
+                    pair: pair.clone(),
+                    request: MarketOrderRequest::Buy {
+                        quantity: Quantity::new(1),
+                        max_quote_amount: AssetAmount::new(100),
+                    },
+                }),
+            ),
+            (3, cancel_first_order()),
+            (4, cancel_first_order()),
+            (
+                5,
+                EngineCommand::StopLimit(PlaceStopLimitOrder {
+                    client_order_id: "stop".into(),
+                    user_id: seller,
+                    pair: pair.clone(),
+                    side: Side::Sell,
+                    quantity: Quantity::new(1),
+                    stop_price: Price::new(90).unwrap(),
+                    limit_price: Price::new(89).unwrap(),
+                }),
+            ),
+        ];
+
+        let mut first = initial_exchange();
+        let mut second = initial_exchange();
+        for (sequence, command) in &commands {
+            let sequence = NonZeroU64::new(*sequence).unwrap();
+            let json = encode_command(sequence, command).unwrap();
+            let (decoded_sequence, decoded_command) = decode_command(&json).unwrap();
+            assert_eq!(decoded_sequence, sequence);
+
+            let apply = |exchange: &mut Exchange, command: &EngineCommand| {
+                command
+                    .prepare(exchange)
+                    .map(PreparedTrade::publish)
+                    .map_err(|error| match error {
+                        TradingServiceError::Exchange(error) => error,
+                        _ => panic!("unexpected error preparing order: {error:?}"),
+                    })
+            };
+            let result = apply(&mut first, command);
+            assert_eq!(
+                result,
+                apply(&mut second, &decoded_command),
+                "command {sequence}"
+            );
+
+            match (sequence.get(), result) {
+                (1 | 5, Ok(EngineResult::Placed(order))) => assert!(order.trades().is_empty()),
+                (2, Ok(EngineResult::Placed(order))) => {
+                    assert_eq!(order.trades().len(), 1);
+                    assert_eq!(order.trades()[0].maker_order_id(), OrderId::new(1));
+                    assert_eq!(order.trades()[0].quantity(), Quantity::new(1));
+                }
+                (3, Ok(EngineResult::Cancelled(order))) => {
+                    assert_eq!(
+                        order.cancelled_order().remaining_quantity(),
+                        Quantity::new(2)
+                    );
+                }
+                (
+                    4,
+                    Err(ExchangeError::Cancel(crate::matching::book::CancelError::OrderNotFound)),
+                ) => {}
+                _ => panic!("unexpected outcome for command {sequence}"),
+            }
+        }
+
+        assert_eq!(
+            first.market_depth(&pair, 10),
+            second.market_depth(&pair, 10)
+        );
+        for user in [seller, buyer] {
+            for symbol in [pair.base(), pair.quote()] {
+                let first_balance = first.ledger().balance(user, symbol);
+                let second_balance = second.ledger().balance(user, symbol);
+                assert_eq!(first_balance.available(), second_balance.available());
+                assert_eq!(first_balance.locked(), second_balance.locked());
+            }
+        }
     }
 }

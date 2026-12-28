@@ -1,6 +1,6 @@
 use sqlx::{FromRow, PgConnection};
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, FromRow, PartialEq, Eq)]
 pub struct UserRecord {
     pub id: i64,
     pub display_name: String,

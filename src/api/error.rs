@@ -76,10 +76,21 @@ impl ApiError {
             message: message.to_string(),
         }
     }
+
+    pub(crate) fn receipt(self) -> (i32, String) {
+        let body = serde_json::json!({"code": self.code, "message": self.message});
+        (i32::from(self.status.as_u16()), body.to_string())
+    }
 }
 
 impl From<ExchangeError> for ApiError {
     fn from(error: ExchangeError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&ExchangeError> for ApiError {
+    fn from(error: &ExchangeError) -> Self {
         match error {
             ExchangeError::UnknownMarket => Self::not_found("MARKET_NOT_FOUND", "market not found"),
 
@@ -124,8 +135,16 @@ impl From<ExchangeError> for ApiError {
 
 impl From<TradingServiceError> for ApiError {
     fn from(error: TradingServiceError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&TradingServiceError> for ApiError {
+    fn from(error: &TradingServiceError) -> Self {
         match error {
             TradingServiceError::Exchange(error) => Self::from(error),
+            TradingServiceError::Admin(error) => Self::from(error),
+            TradingServiceError::User(error) => Self::from(error),
 
             TradingServiceError::UnknownUser => Self::not_found("USER_NOT_FOUND", "user not found"),
 
@@ -149,12 +168,32 @@ impl From<TradingServiceError> for ApiError {
                 Self::bad_request("MARKET_DISABLED", "market is disabled")
             }
 
+            TradingServiceError::DuplicateRequestId => Self::conflict(
+                "DUPLICATE_REQUEST_ID",
+                "this request ID already exists; read its result from the order request endpoint",
+            ),
+
+            TradingServiceError::DuplicateClientOrderId => Self::conflict(
+                "DUPLICATE_CLIENT_ORDER_ID",
+                "an order with this client order ID already exists for this user",
+            ),
+
             TradingServiceError::Database(_) => {
                 Self::internal("DATABASE_ERROR", "database operation failed")
             }
 
+            TradingServiceError::WorkerUnavailable
+            | TradingServiceError::JournalEncode(_)
+            | TradingServiceError::JournalDecode(_)
+            | TradingServiceError::JournalSequenceMismatch => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "TRADING_UNAVAILABLE".to_string(),
+                message: "trading service is unavailable".to_string(),
+            },
+
             TradingServiceError::IdentifierOutOfRange
-            | TradingServiceError::UnexpectedEngineOutput => {
+            | TradingServiceError::UnexpectedEngineOutput
+            | TradingServiceError::CommandSequenceExhausted => {
                 Self::internal("TRADING_SERVICE_ERROR", "order could not be processed")
             }
         }
@@ -163,6 +202,12 @@ impl From<TradingServiceError> for ApiError {
 
 impl From<AdminServiceError> for ApiError {
     fn from(error: AdminServiceError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&AdminServiceError> for ApiError {
+    fn from(error: &AdminServiceError) -> Self {
         match error {
             AdminServiceError::InvalidAssetName => {
                 Self::bad_request("INVALID_ASSET_NAME", "asset name cannot be empty")
@@ -239,6 +284,12 @@ impl From<AdminServiceError> for ApiError {
 
 impl From<UserServiceError> for ApiError {
     fn from(error: UserServiceError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl From<&UserServiceError> for ApiError {
+    fn from(error: &UserServiceError) -> Self {
         match error {
             UserServiceError::InvalidDisplayName => {
                 Self::bad_request("INVALID_DISPLAY_NAME", "invalid display name")

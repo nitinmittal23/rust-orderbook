@@ -1,7 +1,4 @@
-use std::sync::Arc;
-
-use sqlx::{PgPool, types::BigDecimal};
-use tokio::sync::Mutex;
+use sqlx::{PgConnection, types::BigDecimal};
 
 use crate::{
     application::balance_mapping::{delta_to_big_decimal, movement_type},
@@ -10,7 +7,7 @@ use crate::{
         pair::TradingPair,
         primitives::{AssetAmount, Price, Quantity, UserId},
     },
-    exchange::{Exchange, ExchangeError},
+    exchange::{Exchange, ExchangeError, PreparedTrade},
     persistence::postgres::{
         assets::{self, AssetRecord},
         balance_movements::{self, BalanceMovementInsert},
@@ -24,10 +21,27 @@ use crate::{
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct AdminService {
-    exchange: Arc<Mutex<Exchange>>,
-    db: PgPool,
+pub struct DepositFunds {
+    pub reference_id: String,
+    pub user_id: UserId,
+    pub asset: AssetSymbol,
+    pub amount: AssetAmount,
 }
+
+#[derive(Clone)]
+pub struct CreateAsset {
+    pub asset: Asset,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct CreateMarket {
+    pub pair: TradingPair,
+    pub price_tick: Price,
+    pub quantity_step: Quantity,
+}
+
+pub struct AdminService;
 
 #[derive(Debug)]
 pub enum AdminServiceError {
@@ -49,55 +63,38 @@ pub enum AdminServiceError {
 }
 
 impl AdminService {
-    pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
-        Self { exchange, db }
-    }
-
-    pub async fn create_asset(
-        &self,
-        asset: Asset,
-        name: &str,
-    ) -> Result<AssetRecord, AdminServiceError> {
+    pub(crate) async fn prepare_asset<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: CreateAsset,
+    ) -> Result<PreparedTrade<'a, AssetRecord>, AdminServiceError> {
+        let CreateAsset { asset, name } = command;
         let name = name.trim();
         if name.is_empty() {
             return Err(AdminServiceError::InvalidAssetName);
         }
 
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        staged_exchange
-            .register_asset(asset.clone())
+        let prepared = exchange
+            .prepare_register_asset(asset.clone())
             .map_err(AdminServiceError::Exchange)?;
-
-        let mut transaction = self.db.begin().await.map_err(AdminServiceError::Database)?;
-
-        let record = assets::insert(transaction.as_mut(), &asset, name)
+        let record = assets::insert(connection, &asset, name)
             .await
             .map_err(AdminServiceError::Database)?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(AdminServiceError::Database)?;
-
-        *live_exchange = staged_exchange;
-
-        Ok(record)
+        Ok(prepared.map_result(|()| record))
     }
 
-    pub async fn create_market(
-        &self,
-        pair: TradingPair,
-        price_tick: Price,
-        quantity_step: Quantity,
-    ) -> Result<MarketRecord, AdminServiceError> {
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self.db.begin().await.map_err(AdminServiceError::Database)?;
-
-        let base = assets::find_by_symbol(transaction.as_mut(), pair.base())
+    pub(crate) async fn prepare_market<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: CreateMarket,
+    ) -> Result<PreparedTrade<'a, MarketRecord>, AdminServiceError> {
+        let CreateMarket {
+            pair,
+            price_tick,
+            quantity_step,
+        } = command;
+        let base = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownBaseAsset)?;
@@ -106,7 +103,7 @@ impl AdminService {
             return Err(AdminServiceError::BaseAssetDisabled);
         }
 
-        let quote = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownQuoteAsset)?;
@@ -115,37 +112,27 @@ impl AdminService {
             return Err(AdminServiceError::QuoteAssetDisabled);
         }
 
-        staged_exchange
-            .create_market(pair, price_tick, quantity_step)
+        let prepared = exchange
+            .prepare_create_market(pair, price_tick, quantity_step)
             .map_err(AdminServiceError::Exchange)?;
-
-        let record = markets::insert(
-            transaction.as_mut(),
-            base.id,
-            quote.id,
-            price_tick,
-            quantity_step,
-        )
-        .await
-        .map_err(AdminServiceError::Database)?;
-
-        transaction
-            .commit()
+        let record = markets::insert(connection, base.id, quote.id, price_tick, quantity_step)
             .await
             .map_err(AdminServiceError::Database)?;
 
-        *live_exchange = staged_exchange;
-
-        Ok(record)
+        Ok(prepared.map_result(|()| record))
     }
 
-    pub async fn deposit(
-        &self,
-        reference_id: &str,
-        user_id: UserId,
-        asset: &AssetSymbol,
-        amount: AssetAmount,
-    ) -> Result<DepositRecord, AdminServiceError> {
+    pub(crate) async fn prepare_deposit<'a>(
+        connection: &mut PgConnection,
+        exchange: &'a mut Exchange,
+        command: DepositFunds,
+    ) -> Result<PreparedTrade<'a, DepositRecord>, AdminServiceError> {
+        let DepositFunds {
+            reference_id,
+            user_id,
+            asset,
+            amount,
+        } = command;
         let reference_id = reference_id.trim();
 
         if reference_id.is_empty() {
@@ -154,11 +141,7 @@ impl AdminService {
 
         let database_user_id =
             i64::try_from(user_id.value()).map_err(|_| AdminServiceError::IdentifierOutOfRange)?;
-        let mut live_exchange = self.exchange.lock().await;
-        let mut staged_exchange = live_exchange.clone();
-        let mut transaction = self.db.begin().await.map_err(AdminServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
+        let user = users::find_by_id(&mut *connection, database_user_id)
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownUser)?;
@@ -166,7 +149,7 @@ impl AdminService {
             return Err(AdminServiceError::UserDisabled);
         }
 
-        let asset_record = assets::find_by_symbol(transaction.as_mut(), asset)
+        let asset_record = assets::find_by_symbol(&mut *connection, &asset)
             .await
             .map_err(AdminServiceError::Database)?
             .ok_or(AdminServiceError::UnknownAsset)?;
@@ -186,14 +169,14 @@ impl AdminService {
             status: "CREDITED".to_string(),
         };
 
-        let deposit_record = match deposits::insert_if_absent(transaction.as_mut(), &deposit_insert)
+        let deposit_record = match deposits::insert_if_absent(&mut *connection, &deposit_insert)
             .await
             .map_err(AdminServiceError::Database)?
         {
             Some(record) => record,
 
             None => {
-                let existing = deposits::find_by_reference(transaction.as_mut(), reference_id)
+                let existing = deposits::find_by_reference(&mut *connection, reference_id)
                     .await
                     .map_err(AdminServiceError::Database)?
                     .ok_or(AdminServiceError::UnexpectedEngineOutput)?;
@@ -205,18 +188,14 @@ impl AdminService {
                     return Err(AdminServiceError::DepositReferenceConflict);
                 }
 
-                transaction
-                    .commit()
-                    .await
-                    .map_err(AdminServiceError::Database)?;
-
-                return Ok(existing);
+                return Ok(exchange.unchanged(existing));
             }
         };
 
-        let result = staged_exchange
-            .deposit(user_id, asset, amount)
+        let prepared = exchange
+            .prepare_deposit(user_id, &asset, amount)
             .map_err(AdminServiceError::Exchange)?;
+        let result = prepared.result();
 
         let movement = result
             .balance_movements()
@@ -234,7 +213,7 @@ impl AdminService {
             trade_id: None,
         };
 
-        balance_movements::insert(transaction.as_mut(), &movement_insert)
+        balance_movements::insert(&mut *connection, &movement_insert)
             .await
             .map_err(AdminServiceError::Database)?;
 
@@ -244,7 +223,7 @@ impl AdminService {
             .ok_or(AdminServiceError::UnexpectedEngineOutput)?;
 
         balances::upsert(
-            transaction.as_mut(),
+            &mut *connection,
             database_user_id,
             asset_record.id,
             snapshot.available(),
@@ -253,13 +232,6 @@ impl AdminService {
         .await
         .map_err(AdminServiceError::Database)?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(AdminServiceError::Database)?;
-
-        *live_exchange = staged_exchange;
-
-        Ok(deposit_record)
+        Ok(prepared.map_result(|_| deposit_record))
     }
 }

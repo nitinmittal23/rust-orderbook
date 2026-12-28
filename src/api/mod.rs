@@ -10,6 +10,7 @@ mod decimal;
 mod dto;
 mod error;
 mod handlers;
+pub(crate) mod order_receipt;
 mod state;
 
 pub fn router(state: AppState, metrics_handle: PrometheusHandle) -> Router {
@@ -24,6 +25,10 @@ pub fn router(state: AppState, metrics_handle: PrometheusHandle) -> Router {
         .route("/orders/limit", post(handlers::place_limit_order))
         .route("/markets/{base}/{quote}/orders", get(handlers::open_orders))
         .route("/account/orders", get(handlers::account_orders))
+        .route(
+            "/account/order-requests/{request_id}",
+            get(handlers::order_request_receipt),
+        )
         .route("/account/trades", get(handlers::account_trades))
         .route("/account/balances", get(handlers::account_balances))
         .route("/orders/market", post(handlers::place_market_order))

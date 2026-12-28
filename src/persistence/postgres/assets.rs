@@ -2,7 +2,7 @@ use sqlx::{FromRow, PgConnection};
 
 use crate::domain::asset::{Asset, AssetSymbol};
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, FromRow, PartialEq, Eq)]
 pub struct AssetRecord {
     pub id: i64,
     pub symbol: String,

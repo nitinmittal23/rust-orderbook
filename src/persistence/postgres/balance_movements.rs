@@ -66,3 +66,62 @@ pub async fn insert(
     .fetch_one(connection)
     .await
 }
+
+pub(crate) async fn insert_batch(
+    connection: &mut PgConnection,
+    movements: Vec<BalanceMovementInsert>,
+) -> Result<(), sqlx::Error> {
+    if movements.is_empty() {
+        return Ok(());
+    }
+
+    let count = movements.len();
+    let mut operation_ids = Vec::with_capacity(count);
+    let mut user_ids = Vec::with_capacity(count);
+    let mut asset_ids = Vec::with_capacity(count);
+    let mut available_deltas = Vec::with_capacity(count);
+    let mut locked_deltas = Vec::with_capacity(count);
+    let mut movement_types = Vec::with_capacity(count);
+    let mut order_ids = Vec::with_capacity(count);
+    let mut trade_ids = Vec::with_capacity(count);
+    for movement in movements {
+        operation_ids.push(movement.operation_id);
+        user_ids.push(movement.user_id);
+        asset_ids.push(movement.asset_id);
+        available_deltas.push(movement.available_delta_atomic);
+        locked_deltas.push(movement.locked_delta_atomic);
+        movement_types.push(movement.movement_type);
+        order_ids.push(movement.order_id);
+        trade_ids.push(movement.trade_id);
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO balance_movements (
+            operation_id, user_id, asset_id, available_delta_atomic,
+            locked_delta_atomic, movement_type, order_id, trade_id
+        )
+        SELECT operation_id, user_id, asset_id, available_delta_atomic,
+            locked_delta_atomic, movement_type, order_id, trade_id
+        FROM UNNEST(
+            $1::UUID[], $2::BIGINT[], $3::BIGINT[], $4::NUMERIC[],
+            $5::NUMERIC[], $6::TEXT[], $7::BIGINT[], $8::BIGINT[]
+        ) WITH ORDINALITY AS movements(
+            operation_id, user_id, asset_id, available_delta_atomic,
+            locked_delta_atomic, movement_type, order_id, trade_id, position
+        )
+        ORDER BY position
+        "#,
+    )
+    .bind(operation_ids)
+    .bind(user_ids)
+    .bind(asset_ids)
+    .bind(available_deltas)
+    .bind(locked_deltas)
+    .bind(movement_types)
+    .bind(order_ids)
+    .bind(trade_ids)
+    .execute(connection)
+    .await?;
+    Ok(())
+}

@@ -628,6 +628,7 @@ impl TradingWorker {
         }
 
         let operation_id = Uuid::new_v4();
+        let mut movements = Vec::with_capacity(result.balance_movements().len());
 
         for movement in result.balance_movements() {
             let movement_user_id = i64::try_from(movement.user_id().value())
@@ -670,7 +671,7 @@ impl TradingWorker {
                 }
             };
 
-            let movement_insert = BalanceMovementInsert {
+            movements.push(BalanceMovementInsert {
                 operation_id,
                 user_id: movement_user_id,
                 asset_id,
@@ -679,12 +680,12 @@ impl TradingWorker {
                 movement_type: movement_type(movement.reason()).to_string(),
                 order_id,
                 trade_id,
-            };
-
-            balance_movements::insert(&mut *connection, &movement_insert)
-                .await
-                .map_err(TradingServiceError::Database)?;
+            });
         }
+
+        balance_movements::insert_batch(connection, movements)
+            .await
+            .map_err(TradingServiceError::Database)?;
 
         Self::persist_balances(
             connection,
@@ -999,6 +1000,7 @@ impl TradingWorker {
             .map_err(TradingServiceError::Database)?;
 
         let operation_id = Uuid::new_v4();
+        let mut movements = Vec::with_capacity(result.balance_movements().len());
 
         for movement in result.balance_movements() {
             let movement_user_id = i64::try_from(movement.user_id().value())
@@ -1023,7 +1025,7 @@ impl TradingWorker {
                 return Err(TradingServiceError::UnexpectedEngineOutput);
             }
 
-            let movement_insert = BalanceMovementInsert {
+            movements.push(BalanceMovementInsert {
                 operation_id,
                 user_id: movement_user_id,
                 asset_id,
@@ -1032,12 +1034,12 @@ impl TradingWorker {
                 movement_type: movement_type(movement.reason()).to_string(),
                 order_id: Some(movement_order_id),
                 trade_id: None,
-            };
-
-            balance_movements::insert(&mut *connection, &movement_insert)
-                .await
-                .map_err(TradingServiceError::Database)?;
+            });
         }
+
+        balance_movements::insert_batch(connection, movements)
+            .await
+            .map_err(TradingServiceError::Database)?;
 
         Self::persist_balances(
             connection,

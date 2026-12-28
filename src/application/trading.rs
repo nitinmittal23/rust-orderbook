@@ -222,6 +222,13 @@ struct TradingContext {
     market_id: i64,
 }
 
+// The database writes only need the command, its validated IDs, and the matching result.
+struct OrderSettlement {
+    context: TradingContext,
+    command: EngineCommand,
+    result: EngineResult,
+}
+
 struct TradingWorker {
     exchange: Arc<Mutex<Exchange>>,
     connection: PoolConnection<Postgres>,
@@ -561,28 +568,47 @@ impl TradingWorker {
         let started = Instant::now();
         let trade = command.prepare(exchange);
         record_stage_duration("matching", started.elapsed());
-        let trade = trade?;
+        let (changes, result) = trade?.split_result();
 
+        let settlement = OrderSettlement {
+            context,
+            command,
+            result,
+        };
         let started = Instant::now();
-        let persisted = match (command, trade.result()) {
+        let persisted = Self::persist_order_settlement(connection, settlement).await;
+        record_stage_duration("settlement_writes", started.elapsed());
+        let result = persisted?;
+
+        Ok(changes.map_result(|()| result))
+    }
+
+    async fn persist_order_settlement(
+        connection: &mut PgConnection,
+        settlement: OrderSettlement,
+    ) -> Result<EngineResult, TradingServiceError> {
+        let OrderSettlement {
+            context,
+            command,
+            result,
+        } = settlement;
+        match (command, &result) {
             (EngineCommand::Limit(order), EngineResult::Placed(placement)) => {
-                Self::persist_limit_order(connection, context, order, placement).await
+                Self::persist_limit_order(connection, context, order, placement).await?;
             }
             (EngineCommand::Market(order), EngineResult::Placed(placement)) => {
-                Self::persist_market_order(connection, context, order, placement).await
+                Self::persist_market_order(connection, context, order, placement).await?;
             }
             (EngineCommand::StopLimit(order), EngineResult::Placed(placement)) => {
-                Self::persist_stop_limit_order(connection, context, order, placement).await
+                Self::persist_stop_limit_order(connection, context, order, placement).await?;
             }
             (EngineCommand::Cancel(cancel), EngineResult::Cancelled(cancellation)) => {
-                Self::persist_cancellation(connection, context, cancel, cancellation).await
+                Self::persist_cancellation(connection, context, cancel, cancellation).await?;
             }
-            _ => Err(TradingServiceError::UnexpectedEngineOutput),
-        };
-        record_stage_duration("settlement_writes", started.elapsed());
-        persisted?;
+            _ => return Err(TradingServiceError::UnexpectedEngineOutput),
+        }
 
-        Ok(trade)
+        Ok(result)
     }
 
     async fn load_trading_context(

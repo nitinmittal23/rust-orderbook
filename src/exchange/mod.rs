@@ -190,6 +190,26 @@ impl<'a, T> PreparedTrade<'a, T> {
         }
     }
 
+    pub(crate) fn split_result(self) -> (PreparedTrade<'a, ()>, T) {
+        let Self {
+            asset,
+            market,
+            balances,
+            next_order_id,
+            result,
+            exchange,
+        } = self;
+        let changes = PreparedTrade {
+            asset,
+            market,
+            balances,
+            next_order_id,
+            result: (),
+            exchange,
+        };
+        (changes, result)
+    }
+
     pub(crate) fn publish(self) -> T {
         self.balances.publish(&mut self.exchange.ledger);
         if let Some(asset) = self.asset {

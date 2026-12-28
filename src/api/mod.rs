@@ -6,6 +6,7 @@ use axum::{
 use metrics_exporter_prometheus::PrometheusHandle;
 pub use state::AppState;
 
+mod book_events;
 mod decimal;
 mod dto;
 mod error;
@@ -47,6 +48,10 @@ pub fn router(state: AppState, metrics_handle: PrometheusHandle) -> Router {
         )
         .route("/markets", get(handlers::list_markets))
         .route("/markets/{base}/{quote}/depth", get(handlers::market_depth))
+        .route(
+            "/markets/{base}/{quote}/book-events",
+            get(book_events::stream),
+        )
         .route(
             "/markets/{base}/{quote}/trades",
             get(handlers::recent_trades),

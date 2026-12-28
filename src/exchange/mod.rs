@@ -174,6 +174,10 @@ pub(crate) struct ExchangeChanges {
 }
 
 impl ExchangeChanges {
+    pub(crate) fn market_pair(&self) -> Option<&TradingPair> {
+        self.market.as_ref().map(|market| market.pair())
+    }
+
     pub(crate) fn publish(self, exchange: &mut Exchange) {
         self.balances.publish(&mut exchange.ledger);
         if let Some(asset) = self.asset {

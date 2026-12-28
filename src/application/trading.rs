@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot},
+    sync::{Mutex, OwnedMutexGuard, broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -212,6 +212,7 @@ impl EngineResult {
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 const JOURNAL_BATCH_SIZE: usize = 32;
+const BOOK_UPDATE_CAPACITY: usize = 64;
 
 struct QueuedCommand {
     enqueued_at: Instant,
@@ -230,6 +231,7 @@ struct JournaledCommand {
 pub struct TradingService {
     commands: mpsc::Sender<QueuedCommand>,
     last_command_sequence: Arc<Mutex<i64>>,
+    book_updates: broadcast::Sender<TradingPair>,
 }
 
 struct TradingContext {
@@ -391,6 +393,8 @@ impl TradingService {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let (journaled, ready) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let (settlements, pending_settlements) = mpsc::channel(1);
+        let (book_updates, _) = broadcast::channel(BOOK_UPDATE_CAPACITY);
+        let settlement_updates = book_updates.clone();
         let validation_connection = db.acquire().await.map_err(TradingServiceError::Database)?;
         let mut worker = TradingWorker {
             exchange,
@@ -410,7 +414,12 @@ impl TradingService {
                     ready,
                     settlements
                 ),
-                TradingWorker::run_settlement(exchange, connection, pending_settlements),
+                TradingWorker::run_settlement(
+                    exchange,
+                    connection,
+                    pending_settlements,
+                    settlement_updates,
+                ),
             )?;
             Ok(())
         });
@@ -419,9 +428,14 @@ impl TradingService {
             Self {
                 commands,
                 last_command_sequence: Arc::new(Mutex::new(last_sequence)),
+                book_updates,
             },
             task,
         ))
+    }
+
+    pub(crate) fn subscribe_book_updates(&self) -> broadcast::Receiver<TradingPair> {
+        self.book_updates.subscribe()
     }
 
     pub async fn execute(
@@ -802,6 +816,7 @@ impl TradingWorker {
         exchange: Arc<Mutex<Exchange>>,
         mut connection: PoolConnection<Postgres>,
         mut requests: mpsc::Receiver<SettlementRequest>,
+        book_updates: broadcast::Sender<TradingPair>,
     ) -> Result<(), TradingServiceError> {
         while let Some(SettlementRequest {
             sequence,
@@ -824,17 +839,17 @@ impl TradingWorker {
                     )
                     .await?;
                     let mut live = exchange.lock().await;
+                    let mut publish = |(changes, result): (ExchangeChanges, EngineResult)| {
+                        let pair = changes.market_pair().cloned();
+                        changes.publish(&mut live);
+                        if let Some(pair) = pair {
+                            let _ = book_updates.send(pair);
+                        }
+                        result
+                    };
                     SettlementOutcomes {
-                        first: first.map(|(changes, result)| {
-                            changes.publish(&mut live);
-                            result
-                        }),
-                        second: second.map(|outcome| {
-                            outcome.map(|(changes, result)| {
-                                changes.publish(&mut live);
-                                result
-                            })
-                        }),
+                        first: first.map(&mut publish),
+                        second: second.map(|outcome| outcome.map(publish)),
                     }
                 }
                 SettlementWork::Administration {
@@ -1753,6 +1768,7 @@ mod tests {
         let service = TradingService {
             commands,
             last_command_sequence: Arc::new(Mutex::new(0)),
+            book_updates: broadcast::channel(1).0,
         };
         let other_request = service.clone();
         let pair = TradingPair::new(

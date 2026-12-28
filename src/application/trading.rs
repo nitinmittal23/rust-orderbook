@@ -86,12 +86,14 @@ pub enum EngineCommand {
 }
 
 impl EngineCommand {
-    fn user_and_pair(&self) -> Option<(UserId, &TradingPair)> {
+    fn order_details(&self) -> Option<(UserId, &TradingPair, Option<&str>)> {
         match self {
-            Self::Limit(order) => Some((order.user_id, &order.pair)),
-            Self::Market(order) => Some((order.user_id, &order.pair)),
-            Self::StopLimit(order) => Some((order.user_id, &order.pair)),
-            Self::Cancel(order) => Some((order.user_id, &order.pair)),
+            Self::Limit(order) => Some((order.user_id, &order.pair, Some(&order.client_order_id))),
+            Self::Market(order) => Some((order.user_id, &order.pair, Some(&order.client_order_id))),
+            Self::StopLimit(order) => {
+                Some((order.user_id, &order.pair, Some(&order.client_order_id)))
+            }
+            Self::Cancel(order) => Some((order.user_id, &order.pair, None)),
             Self::Deposit(_)
             | Self::CreateAsset(_)
             | Self::CreateMarket(_)
@@ -246,6 +248,7 @@ pub enum TradingServiceError {
     UnknownQuoteAsset,
     UnknownMarket,
     MarketDisabled,
+    DuplicateClientOrderId,
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
     CommandSequenceExhausted,
@@ -260,9 +263,6 @@ pub enum TradingServiceError {
 impl TradingServiceError {
     fn is_command_rejection(&self) -> bool {
         match self {
-            Self::Database(sqlx::Error::Database(error)) => {
-                error.constraint() == Some("orders_user_client_id_unique")
-            }
             Self::User(UserServiceError::EmailAlreadyExists) => true,
             Self::Admin(
                 AdminServiceError::InvalidAssetName
@@ -296,6 +296,7 @@ impl TradingServiceError {
             | Self::UnknownQuoteAsset
             | Self::UnknownMarket
             | Self::MarketDisabled
+            | Self::DuplicateClientOrderId
             | Self::IdentifierOutOfRange
             | Self::BaseAssetDisabled
             | Self::QuoteAssetDisabled => true,
@@ -557,11 +558,11 @@ impl TradingWorker {
             }
             order => order,
         };
-        let (user_id, pair) = command
-            .user_and_pair()
+        let (user_id, pair, client_order_id) = command
+            .order_details()
             .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
         let started = Instant::now();
-        let context = Self::load_trading_context(connection, user_id, pair).await;
+        let context = Self::load_trading_context(connection, user_id, pair, client_order_id).await;
         record_stage_duration("validation", started.elapsed());
         let context = context?;
 
@@ -615,6 +616,7 @@ impl TradingWorker {
         connection: &mut PgConnection,
         user_id: UserId,
         pair: &TradingPair,
+        client_order_id: Option<&str>,
     ) -> Result<TradingContext, TradingServiceError> {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
@@ -628,6 +630,7 @@ impl TradingWorker {
             quote_enabled: Option<bool>,
             market_id: Option<i64>,
             market_enabled: Option<bool>,
+            duplicate_client_order_id: bool,
         }
 
         // Keep a row even if a lookup fails so each check can return its existing error.
@@ -640,9 +643,14 @@ impl TradingWorker {
                 quote.id AS quote_asset_id,
                 quote.enabled AS quote_enabled,
                 market.id AS market_id,
-                market.enabled AS market_enabled
-            FROM (VALUES ($1::BIGINT, $2::TEXT, $3::TEXT))
-                AS requested(user_id, base_symbol, quote_symbol)
+                market.enabled AS market_enabled,
+                EXISTS (
+                    SELECT 1 FROM orders
+                    WHERE user_id = requested.user_id
+                      AND client_order_id = requested.client_order_id
+                ) AS duplicate_client_order_id
+            FROM (VALUES ($1::BIGINT, $2::TEXT, $3::TEXT, $4::TEXT))
+                AS requested(user_id, base_symbol, quote_symbol, client_order_id)
             LEFT JOIN users AS trader ON trader.id = requested.user_id
             LEFT JOIN assets AS base ON base.symbol = requested.base_symbol
             LEFT JOIN assets AS quote ON quote.symbol = requested.quote_symbol
@@ -653,6 +661,7 @@ impl TradingWorker {
         .bind(database_user_id)
         .bind(pair.base().as_str())
         .bind(pair.quote().as_str())
+        .bind(client_order_id)
         .fetch_one(connection)
         .await
         .map_err(TradingServiceError::Database)?;
@@ -680,12 +689,34 @@ impl TradingWorker {
             return Err(TradingServiceError::MarketDisabled);
         }
 
+        if row.duplicate_client_order_id {
+            return Err(TradingServiceError::DuplicateClientOrderId);
+        }
+
         Ok(TradingContext {
             user_id: database_user_id,
             base_asset_id,
             quote_asset_id,
             market_id,
         })
+    }
+
+    async fn insert_new_order(
+        connection: &mut PgConnection,
+        order: &OrderInsert,
+    ) -> Result<(), TradingServiceError> {
+        orders::insert(connection, order)
+            .await
+            .map_err(|error| match &error {
+                sqlx::Error::Database(db_error)
+                    if db_error.is_unique_violation()
+                        && db_error.constraint() == Some("orders_user_client_id_unique") =>
+                {
+                    TradingServiceError::DuplicateClientOrderId
+                }
+                _ => TradingServiceError::Database(error),
+            })?;
+        Ok(())
     }
 
     async fn persist_balances(
@@ -955,9 +986,7 @@ impl TradingWorker {
             closed_at,
         };
 
-        orders::insert(&mut *connection, &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
             &mut *connection,
@@ -1045,9 +1074,7 @@ impl TradingWorker {
             closed_at: Some(Utc::now()),
         };
 
-        orders::insert(&mut *connection, &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
             &mut *connection,
@@ -1118,9 +1145,7 @@ impl TradingWorker {
             closed_at: None,
         };
 
-        orders::insert(&mut *connection, &order_insert)
-            .await
-            .map_err(TradingServiceError::Database)?;
+        Self::insert_new_order(connection, &order_insert).await?;
 
         Self::persist_placement_result(
             &mut *connection,

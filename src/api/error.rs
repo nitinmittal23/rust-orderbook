@@ -151,6 +151,11 @@ impl From<TradingServiceError> for ApiError {
                 Self::bad_request("MARKET_DISABLED", "market is disabled")
             }
 
+            TradingServiceError::DuplicateClientOrderId => Self::conflict(
+                "DUPLICATE_CLIENT_ORDER_ID",
+                "an order with this client order ID already exists for this user",
+            ),
+
             TradingServiceError::Database(_) => {
                 Self::internal("DATABASE_ERROR", "database operation failed")
             }

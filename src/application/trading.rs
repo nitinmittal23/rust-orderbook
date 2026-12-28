@@ -29,8 +29,8 @@ use crate::{
         primitives::{OrderId, Price, Quantity, UserId},
     },
     exchange::{
-        Exchange, ExchangeError, MarketOrderRequest, OrderCancellationResult, OrderPlacementResult,
-        PreparedTrade,
+        Exchange, ExchangeChanges, ExchangeError, MarketOrderRequest, OrderCancellationResult,
+        OrderPlacementResult, PreparedTrade,
     },
     persistence::postgres::{
         assets::AssetRecord,
@@ -242,8 +242,13 @@ struct SettlementRequest {
     reply: oneshot::Sender<CommandOutcome>,
 }
 
+struct PendingOrder {
+    changes: ExchangeChanges,
+    settlement: OrderSettlement,
+}
+
 enum SettlementWork {
-    Order(Result<OrderSettlement, TradingServiceError>),
+    Order(Result<PendingOrder, TradingServiceError>),
     Administration {
         exchange: OwnedMutexGuard<Exchange>,
         command: EngineCommand,
@@ -363,8 +368,13 @@ impl TradingService {
         let task = tokio::spawn(async move {
             tokio::try_join!(
                 write_journal(writer_connection, receiver, journaled),
-                TradingWorker::run_matcher(exchange, validation_connection, ready, settlements),
-                TradingWorker::run_settlement(connection, pending_settlements),
+                TradingWorker::run_matcher(
+                    exchange.clone(),
+                    validation_connection,
+                    ready,
+                    settlements
+                ),
+                TradingWorker::run_settlement(exchange, connection, pending_settlements),
             )?;
             Ok(())
         });
@@ -500,38 +510,24 @@ impl TradingWorker {
             record_stage_duration("matcher_queue", committed_at.elapsed());
             metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
-            let result = if command.order_details().is_some() {
-                match Self::prepare_order(&mut validation, &mut live, command).await {
-                    Ok((changes, settlement)) => {
-                        let result = Self::request_settlement(
-                            &settlements,
-                            sequence,
-                            SettlementWork::Order(Ok(settlement)),
-                        )
-                        .await?;
-                        result.map(|result| changes.map_result(|()| result).publish())
-                    }
-                    Err(error) => {
-                        Self::request_settlement(
-                            &settlements,
-                            sequence,
-                            SettlementWork::Order(Err(error)),
-                        )
-                        .await?
-                    }
-                }
+            let work = if command.order_details().is_some() {
+                let pending = Self::prepare_order(&mut validation, &mut live, command)
+                    .await
+                    .map(|(changes, settlement)| PendingOrder {
+                        changes: changes.detach(),
+                        settlement,
+                    });
+                // The matcher waits for confirmation, but readers can see the committed book.
+                drop(live);
+                SettlementWork::Order(pending)
             } else {
-                Self::request_settlement(
-                    &settlements,
-                    sequence,
-                    SettlementWork::Administration {
-                        exchange: live,
-                        command,
-                    },
-                )
-                .await?
+                SettlementWork::Administration {
+                    exchange: live,
+                    command,
+                }
             };
 
+            let result = Self::request_settlement(&settlements, sequence, work).await?;
             // A caller can disconnect while its command is being processed.
             let _ = reply.send(result);
         }
@@ -558,6 +554,7 @@ impl TradingWorker {
     }
 
     async fn run_settlement(
+        exchange: Arc<Mutex<Exchange>>,
         mut connection: PoolConnection<Postgres>,
         mut requests: mpsc::Receiver<SettlementRequest>,
     ) -> Result<(), TradingServiceError> {
@@ -569,7 +566,14 @@ impl TradingWorker {
         {
             let outcome = match work {
                 SettlementWork::Order(order) => {
-                    Self::settle_order(&mut connection, sequence, order).await?
+                    match Self::settle_order(&mut connection, sequence, order).await? {
+                        Ok((changes, result)) => {
+                            let mut live = exchange.lock().await;
+                            changes.publish(&mut live);
+                            Ok(result)
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 SettlementWork::Administration {
                     mut exchange,
@@ -584,20 +588,26 @@ impl TradingWorker {
     async fn settle_order(
         connection: &mut PgConnection,
         sequence: i64,
-        order: Result<OrderSettlement, TradingServiceError>,
-    ) -> Result<CommandOutcome, TradingServiceError> {
+        order: Result<PendingOrder, TradingServiceError>,
+    ) -> Result<Result<(ExchangeChanges, EngineResult), TradingServiceError>, TradingServiceError>
+    {
         let mut transaction = connection
             .begin()
             .await
             .map_err(TradingServiceError::Database)?;
         let outcome = match order {
-            Ok(order) => {
+            Ok(PendingOrder {
+                changes,
+                settlement,
+            }) => {
                 let mut attempt = transaction
                     .begin()
                     .await
                     .map_err(TradingServiceError::Database)?;
-                let persisted = Self::persist_order_settlement(attempt.as_mut(), order).await;
-                Self::finish_attempt(attempt, persisted).await?
+                let persisted = Self::persist_order_settlement(attempt.as_mut(), settlement).await;
+                Self::finish_attempt(attempt, persisted)
+                    .await?
+                    .map(|result| (changes, result))
             }
             Err(error) if error.is_command_rejection() => Err(error),
             Err(error) => return Err(error),

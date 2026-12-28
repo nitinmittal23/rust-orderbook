@@ -164,12 +164,30 @@ pub struct Exchange {
     next_order_id: u64,
 }
 
-/// A command's result and the exchange changes that can be published after settlement.
-pub(crate) struct PreparedTrade<'a, T> {
+/// Exchange updates waiting for the settlement transaction to commit.
+pub(crate) struct ExchangeChanges {
     asset: Option<Asset>,
     market: Option<Market>,
     balances: BalanceChanges,
     next_order_id: u64,
+}
+
+impl ExchangeChanges {
+    pub(crate) fn publish(self, exchange: &mut Exchange) {
+        self.balances.publish(&mut exchange.ledger);
+        if let Some(asset) = self.asset {
+            exchange.assets.insert(asset.symbol().clone(), asset);
+        }
+        if let Some(market) = self.market {
+            exchange.markets.insert(market.pair().clone(), market);
+        }
+        exchange.next_order_id = self.next_order_id;
+    }
+}
+
+/// A command's result and the exchange changes that can be published after settlement.
+pub(crate) struct PreparedTrade<'a, T> {
+    changes: ExchangeChanges,
     result: T,
     exchange: &'a mut Exchange,
 }
@@ -181,10 +199,7 @@ impl<'a, T> PreparedTrade<'a, T> {
 
     pub(crate) fn map_result<U>(self, map: impl FnOnce(T) -> U) -> PreparedTrade<'a, U> {
         PreparedTrade {
-            asset: self.asset,
-            market: self.market,
-            balances: self.balances,
-            next_order_id: self.next_order_id,
+            changes: self.changes,
             result: map(self.result),
             exchange: self.exchange,
         }
@@ -192,34 +207,29 @@ impl<'a, T> PreparedTrade<'a, T> {
 
     pub(crate) fn split_result(self) -> (PreparedTrade<'a, ()>, T) {
         let Self {
-            asset,
-            market,
-            balances,
-            next_order_id,
+            changes,
             result,
             exchange,
         } = self;
-        let changes = PreparedTrade {
-            asset,
-            market,
-            balances,
-            next_order_id,
-            result: (),
-            exchange,
-        };
-        (changes, result)
+        (
+            PreparedTrade {
+                changes,
+                result: (),
+                exchange,
+            },
+            result,
+        )
     }
 
     pub(crate) fn publish(self) -> T {
-        self.balances.publish(&mut self.exchange.ledger);
-        if let Some(asset) = self.asset {
-            self.exchange.assets.insert(asset.symbol().clone(), asset);
-        }
-        if let Some(market) = self.market {
-            self.exchange.markets.insert(market.pair().clone(), market);
-        }
-        self.exchange.next_order_id = self.next_order_id;
+        self.changes.publish(self.exchange);
         self.result
+    }
+}
+
+impl PreparedTrade<'_, ()> {
+    pub(crate) fn detach(self) -> ExchangeChanges {
+        self.changes
     }
 }
 
@@ -280,7 +290,7 @@ impl Exchange {
             return Err(ExchangeError::AssetAlreadyRegistered);
         }
         let mut prepared = self.unchanged(());
-        prepared.asset = Some(asset);
+        prepared.changes.asset = Some(asset);
         Ok(prepared)
     }
 
@@ -316,7 +326,7 @@ impl Exchange {
         let market = Market::new(pair, base_asset, price_tick, quantity_step)
             .map_err(ExchangeError::MarketCreation)?;
         let mut prepared = self.unchanged(());
-        prepared.market = Some(market);
+        prepared.changes.market = Some(market);
         Ok(prepared)
     }
 
@@ -400,10 +410,12 @@ impl Exchange {
 
         let balance_snapshots = draft.snapshots_for_movements(&balance_movements);
         Ok(PreparedTrade {
-            asset: None,
-            market: None,
-            balances: draft.into_changes(),
-            next_order_id: self.next_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: None,
+                balances: draft.into_changes(),
+                next_order_id: self.next_order_id,
+            },
             result: BalanceOperationResult {
                 balance_movements,
                 balance_snapshots,
@@ -414,10 +426,12 @@ impl Exchange {
 
     pub(crate) fn unchanged<T>(&mut self, result: T) -> PreparedTrade<'_, T> {
         PreparedTrade {
-            asset: None,
-            market: None,
-            balances: self.ledger.draft().into_changes(),
-            next_order_id: self.next_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: None,
+                balances: self.ledger.draft().into_changes(),
+                next_order_id: self.next_order_id,
+            },
             result,
             exchange: self,
         }
@@ -631,10 +645,12 @@ impl Exchange {
         let market_snapshot = staged_market.snapshot();
 
         Ok(PreparedTrade {
-            asset: None,
-            market: Some(staged_market),
-            balances: staged_ledger.into_changes(),
-            next_order_id: following_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: Some(staged_market),
+                balances: staged_ledger.into_changes(),
+                next_order_id: following_order_id,
+            },
             result: OrderPlacementResult::from_matching(
                 order_id,
                 outcome,
@@ -762,10 +778,12 @@ impl Exchange {
         let market_snapshot = staged_market.snapshot();
 
         Ok(PreparedTrade {
-            asset: None,
-            market: Some(staged_market),
-            balances: staged_ledger.into_changes(),
-            next_order_id: following_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: Some(staged_market),
+                balances: staged_ledger.into_changes(),
+                next_order_id: following_order_id,
+            },
             result: OrderPlacementResult::from_matching(
                 order_id,
                 outcome,
@@ -832,10 +850,12 @@ impl Exchange {
         let market_snapshot = staged_market.snapshot();
 
         Ok(PreparedTrade {
-            asset: None,
-            market: Some(staged_market),
-            balances: staged_ledger.into_changes(),
-            next_order_id: following_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: Some(staged_market),
+                balances: staged_ledger.into_changes(),
+                next_order_id: following_order_id,
+            },
             result: OrderPlacementResult {
                 order_id,
                 trades: Vec::new(),
@@ -920,10 +940,12 @@ impl Exchange {
         let balance_snapshots = staged_ledger.snapshots_for_movements(&balance_movements);
 
         Ok(PreparedTrade {
-            asset: None,
-            market: Some(staged_market),
-            balances: staged_ledger.into_changes(),
-            next_order_id: self.next_order_id,
+            changes: ExchangeChanges {
+                asset: None,
+                market: Some(staged_market),
+                balances: staged_ledger.into_changes(),
+                next_order_id: self.next_order_id,
+            },
             result: OrderCancellationResult {
                 cancelled_order,
                 order_change,

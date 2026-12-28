@@ -20,6 +20,7 @@ use crate::{
 
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct DepositFunds {
     pub reference_id: String,
     pub user_id: UserId,
@@ -27,11 +28,13 @@ pub struct DepositFunds {
     pub amount: AssetAmount,
 }
 
+#[derive(Clone)]
 pub struct CreateAsset {
     pub asset: Asset,
     pub name: String,
 }
 
+#[derive(Clone)]
 pub struct CreateMarket {
     pub pair: TradingPair,
     pub price_tick: Price,

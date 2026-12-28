@@ -2,6 +2,7 @@ use sqlx::PgConnection;
 
 use crate::persistence::postgres::users::{self, UserRecord};
 
+#[derive(Clone)]
 pub struct CreateUser {
     pub(crate) display_name: String,
     pub(crate) email: String,

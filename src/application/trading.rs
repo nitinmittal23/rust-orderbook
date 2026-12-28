@@ -8,7 +8,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    accounting::ledger::BalanceMovementReason,
+    accounting::ledger::{BalanceMovementReason, BalanceSnapshot},
     application::{
         balance_mapping::{delta_to_big_decimal, movement_type},
         command_record::{CommandRecordError, decode_command, encode_command},
@@ -24,7 +24,8 @@ use crate::{
     },
     persistence::postgres::{
         balance_movements::{self, BalanceMovementInsert},
-        balances, command_journal,
+        balances::{self, BalanceWrite},
+        command_journal,
         markets::{self, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
@@ -517,6 +518,38 @@ impl TradingWorker {
         })
     }
 
+    async fn persist_balances(
+        connection: &mut PgConnection,
+        pair: &TradingPair,
+        base_asset_id: i64,
+        quote_asset_id: i64,
+        snapshots: &[BalanceSnapshot],
+    ) -> Result<(), TradingServiceError> {
+        let mut writes = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let user_id = i64::try_from(snapshot.user_id().value())
+                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+            let asset_id = if snapshot.asset() == pair.base() {
+                base_asset_id
+            } else if snapshot.asset() == pair.quote() {
+                quote_asset_id
+            } else {
+                return Err(TradingServiceError::UnexpectedEngineOutput);
+            };
+
+            writes.push(BalanceWrite {
+                user_id,
+                asset_id,
+                available: snapshot.available(),
+                locked: snapshot.locked(),
+            });
+        }
+
+        balances::upsert_batch(connection, &writes)
+            .await
+            .map_err(TradingServiceError::Database)
+    }
+
     async fn persist_placement_result(
         connection: &mut PgConnection,
         result: &OrderPlacementResult,
@@ -653,28 +686,14 @@ impl TradingWorker {
                 .map_err(TradingServiceError::Database)?;
         }
 
-        for snapshot in result.balance_snapshots() {
-            let snapshot_user_id = i64::try_from(snapshot.user_id().value())
-                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-            let asset_id = if snapshot.asset() == pair.base() {
-                base_asset_id
-            } else if snapshot.asset() == pair.quote() {
-                quote_asset_id
-            } else {
-                return Err(TradingServiceError::UnexpectedEngineOutput);
-            };
-
-            balances::upsert(
-                &mut *connection,
-                snapshot_user_id,
-                asset_id,
-                snapshot.available(),
-                snapshot.locked(),
-            )
-            .await
-            .map_err(TradingServiceError::Database)?;
-        }
+        Self::persist_balances(
+            connection,
+            pair,
+            base_asset_id,
+            quote_asset_id,
+            result.balance_snapshots(),
+        )
+        .await?;
 
         let market_snapshot = result.market_snapshot();
 
@@ -1020,28 +1039,14 @@ impl TradingWorker {
                 .map_err(TradingServiceError::Database)?;
         }
 
-        for snapshot in result.balance_snapshots() {
-            let snapshot_user_id = i64::try_from(snapshot.user_id().value())
-                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
-
-            let asset_id = if snapshot.asset() == pair.base() {
-                context.base_asset_id
-            } else if snapshot.asset() == pair.quote() {
-                context.quote_asset_id
-            } else {
-                return Err(TradingServiceError::UnexpectedEngineOutput);
-            };
-
-            balances::upsert(
-                &mut *connection,
-                snapshot_user_id,
-                asset_id,
-                snapshot.available(),
-                snapshot.locked(),
-            )
-            .await
-            .map_err(TradingServiceError::Database)?;
-        }
+        Self::persist_balances(
+            connection,
+            &pair,
+            context.base_asset_id,
+            context.quote_asset_id,
+            result.balance_snapshots(),
+        )
+        .await?;
 
         Ok(())
     }

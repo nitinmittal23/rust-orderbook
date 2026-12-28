@@ -1,5 +1,5 @@
 use chrono::Utc;
-use sqlx::{Acquire, PgConnection, Postgres, pool::PoolConnection, types::BigDecimal};
+use sqlx::{Acquire, FromRow, PgConnection, Postgres, pool::PoolConnection, types::BigDecimal};
 use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
@@ -22,13 +22,11 @@ use crate::{
         Exchange, ExchangeError, MarketOrderRequest, OrderCancellationResult, OrderPlacementResult,
     },
     persistence::postgres::{
-        assets,
         balance_movements::{self, BalanceMovementInsert},
         balances, command_journal,
         markets::{self, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
-        users,
     },
 };
 
@@ -450,47 +448,72 @@ impl TradingWorker {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let user = users::find_by_id(&mut *connection, database_user_id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownUser)?;
+        #[derive(FromRow)]
+        struct TradingContextRow {
+            user_enabled: Option<bool>,
+            base_asset_id: Option<i64>,
+            base_enabled: Option<bool>,
+            quote_asset_id: Option<i64>,
+            quote_enabled: Option<bool>,
+            market_id: Option<i64>,
+            market_enabled: Option<bool>,
+        }
 
-        if !user.enabled {
+        // Keep a row even if a lookup fails so each check can return its existing error.
+        let row = sqlx::query_as::<_, TradingContextRow>(
+            r#"
+            SELECT
+                trader.enabled AS user_enabled,
+                base.id AS base_asset_id,
+                base.enabled AS base_enabled,
+                quote.id AS quote_asset_id,
+                quote.enabled AS quote_enabled,
+                market.id AS market_id,
+                market.enabled AS market_enabled
+            FROM (VALUES ($1::BIGINT, $2::TEXT, $3::TEXT))
+                AS requested(user_id, base_symbol, quote_symbol)
+            LEFT JOIN users AS trader ON trader.id = requested.user_id
+            LEFT JOIN assets AS base ON base.symbol = requested.base_symbol
+            LEFT JOIN assets AS quote ON quote.symbol = requested.quote_symbol
+            LEFT JOIN markets AS market
+                ON market.base_asset_id = base.id AND market.quote_asset_id = quote.id
+            "#,
+        )
+        .bind(database_user_id)
+        .bind(pair.base().as_str())
+        .bind(pair.quote().as_str())
+        .fetch_one(connection)
+        .await
+        .map_err(TradingServiceError::Database)?;
+
+        if !row.user_enabled.ok_or(TradingServiceError::UnknownUser)? {
             return Err(TradingServiceError::UserDisabled);
         }
 
-        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
-            .await
-            .map_err(TradingServiceError::Database)?
+        let base_asset_id = row
+            .base_asset_id
             .ok_or(TradingServiceError::UnknownBaseAsset)?;
-
-        if !base_asset.enabled {
+        if row.base_enabled != Some(true) {
             return Err(TradingServiceError::BaseAssetDisabled);
         }
 
-        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
-            .await
-            .map_err(TradingServiceError::Database)?
+        let quote_asset_id = row
+            .quote_asset_id
             .ok_or(TradingServiceError::UnknownQuoteAsset)?;
-
-        if !quote_asset.enabled {
+        if row.quote_enabled != Some(true) {
             return Err(TradingServiceError::QuoteAssetDisabled);
         }
 
-        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
-            .await
-            .map_err(TradingServiceError::Database)?
-            .ok_or(TradingServiceError::UnknownMarket)?;
-
-        if !market.enabled {
+        let market_id = row.market_id.ok_or(TradingServiceError::UnknownMarket)?;
+        if row.market_enabled != Some(true) {
             return Err(TradingServiceError::MarketDisabled);
         }
 
         Ok(TradingContext {
             user_id: database_user_id,
-            base_asset_id: base_asset.id,
-            quote_asset_id: quote_asset.id,
-            market_id: market.id,
+            base_asset_id,
+            quote_asset_id,
+            market_id,
         })
     }
 

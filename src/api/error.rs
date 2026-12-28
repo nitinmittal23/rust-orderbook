@@ -153,7 +153,10 @@ impl From<TradingServiceError> for ApiError {
                 Self::internal("DATABASE_ERROR", "database operation failed")
             }
 
-            TradingServiceError::WorkerUnavailable => Self {
+            TradingServiceError::WorkerUnavailable
+            | TradingServiceError::JournalEncode(_)
+            | TradingServiceError::JournalDecode(_)
+            | TradingServiceError::JournalSequenceMismatch => Self {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "TRADING_UNAVAILABLE".to_string(),
                 message: "trading service is unavailable".to_string(),

@@ -1,13 +1,16 @@
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, task::JoinHandle};
 
 use crate::{
     application::{
-        admin::AdminService, market_data::MarketDataService, trading::TradingService,
+        admin::AdminService,
+        market_data::MarketDataService,
+        trading::{TradingService, TradingServiceError},
         user::UserService,
     },
     exchange::Exchange,
+    persistence::postgres::command_journal,
 };
 
 #[derive(Clone)]
@@ -21,19 +24,30 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(exchange: Exchange, db: PgPool) -> Self {
+    pub async fn new(
+        exchange: Exchange,
+        db: PgPool,
+        matcher_connection: PoolConnection<Postgres>,
+    ) -> Result<(Self, JoinHandle<Result<(), TradingServiceError>>), TradingServiceError> {
         let exchange = Arc::new(Mutex::new(exchange));
-        let trading_service = TradingService::new(exchange.clone(), db.clone());
+        let writer_connection = command_journal::open_writer(&db)
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let (trading_service, worker) =
+            TradingService::start(exchange.clone(), matcher_connection, writer_connection).await?;
         let admin_service = AdminService::new(exchange.clone(), db.clone());
         let user_service = UserService::new(db.clone());
         let market_data_service = MarketDataService::new(db.clone());
-        Self {
-            exchange,
-            db,
-            trading_service,
-            admin_service,
-            user_service,
-            market_data_service,
-        }
+        Ok((
+            Self {
+                exchange,
+                db,
+                trading_service,
+                admin_service,
+                user_service,
+                market_data_service,
+            },
+            worker,
+        ))
     }
 }

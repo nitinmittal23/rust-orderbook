@@ -1,12 +1,18 @@
 use chrono::Utc;
-use sqlx::{PgConnection, PgPool, types::BigDecimal};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use sqlx::{Acquire, PgConnection, Postgres, pool::PoolConnection, types::BigDecimal};
+use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 use crate::{
     accounting::ledger::BalanceMovementReason,
-    application::balance_mapping::{delta_to_big_decimal, movement_type},
+    application::{
+        balance_mapping::{delta_to_big_decimal, movement_type},
+        command_record::{CommandRecordError, decode_command, encode_command},
+    },
     domain::{
         order::{OrderStatus, Side},
         pair::TradingPair,
@@ -18,7 +24,7 @@ use crate::{
     persistence::postgres::{
         assets,
         balance_movements::{self, BalanceMovementInsert},
-        balances,
+        balances, command_journal,
         markets::{self, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
@@ -88,22 +94,25 @@ impl EngineResult {
 }
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
+const JOURNAL_BATCH_SIZE: usize = 32;
 
 struct QueuedCommand {
-    sequence: u64,
+    sequence: i64,
     command: EngineCommand,
     reply: oneshot::Sender<Result<EngineResult, TradingServiceError>>,
 }
 
+struct JournaledCommand(QueuedCommand);
+
 #[derive(Clone)]
 pub struct TradingService {
     commands: mpsc::Sender<QueuedCommand>,
-    last_command_sequence: Arc<Mutex<u64>>,
+    last_command_sequence: Arc<Mutex<i64>>,
 }
 
 struct TradingWorker {
     exchange: Arc<Mutex<Exchange>>,
-    db: PgPool,
+    connection: PoolConnection<Postgres>,
 }
 
 #[derive(Debug)]
@@ -119,9 +128,36 @@ pub enum TradingServiceError {
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
     CommandSequenceExhausted,
+    JournalEncode(serde_json::Error),
+    JournalDecode(CommandRecordError),
+    JournalSequenceMismatch,
     WorkerUnavailable,
     BaseAssetDisabled,
     QuoteAssetDisabled,
+}
+
+impl TradingServiceError {
+    fn is_command_rejection(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(error)) => {
+                error.constraint() == Some("orders_user_client_id_unique")
+            }
+            Self::Exchange(
+                ExchangeError::SettlementInvariantViolation | ExchangeError::OrderIdExhausted,
+            ) => false,
+            Self::Exchange(_)
+            | Self::UnknownUser
+            | Self::UserDisabled
+            | Self::UnknownBaseAsset
+            | Self::UnknownQuoteAsset
+            | Self::UnknownMarket
+            | Self::MarketDisabled
+            | Self::IdentifierOutOfRange
+            | Self::BaseAssetDisabled
+            | Self::QuoteAssetDisabled => true,
+            _ => false,
+        }
+    }
 }
 
 fn order_status_name(status: OrderStatus) -> &'static str {
@@ -136,15 +172,33 @@ fn order_status_name(status: OrderStatus) -> &'static str {
 }
 
 impl TradingService {
-    pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
+    pub async fn start(
+        exchange: Arc<Mutex<Exchange>>,
+        matcher_connection: PoolConnection<Postgres>,
+        writer_connection: PoolConnection<Postgres>,
+    ) -> Result<(Self, JoinHandle<Result<(), TradingServiceError>>), TradingServiceError> {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let worker = TradingWorker { exchange, db };
-        tokio::spawn(worker.run(receiver));
+        let (journaled, ready) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
+        let mut worker = TradingWorker {
+            exchange,
+            connection: matcher_connection,
+        };
+        let last_sequence = worker.recover().await?;
+        let task = tokio::spawn(async move {
+            tokio::try_join!(
+                write_journal(writer_connection, receiver, journaled),
+                worker.run(ready),
+            )?;
+            Ok(())
+        });
 
-        Self {
-            commands,
-            last_command_sequence: Arc::new(Mutex::new(0)),
-        }
+        Ok((
+            Self {
+                commands,
+                last_command_sequence: Arc::new(Mutex::new(last_sequence)),
+            },
+            task,
+        ))
     }
 
     pub async fn execute(
@@ -179,43 +233,155 @@ impl TradingService {
     }
 }
 
-impl TradingWorker {
-    async fn run(self, mut commands: mpsc::Receiver<QueuedCommand>) {
-        while let Some(QueuedCommand {
-            sequence,
-            command,
-            reply,
-        }) = commands.recv().await
-        {
-            let result = self.process(sequence, command).await;
-            // A caller can disconnect while its command is being processed.
-            let _ = reply.send(result);
+async fn write_journal(
+    mut connection: PoolConnection<Postgres>,
+    mut commands: mpsc::Receiver<QueuedCommand>,
+    journaled: mpsc::Sender<JournaledCommand>,
+) -> Result<(), TradingServiceError> {
+    let mut batch = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut sequences = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut records = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+
+    while commands.recv_many(&mut batch, JOURNAL_BATCH_SIZE).await != 0 {
+        for entry in &batch {
+            let number = u64::try_from(entry.sequence)
+                .ok()
+                .and_then(NonZeroU64::new)
+                .ok_or(TradingServiceError::JournalSequenceMismatch)?;
+            sequences.push(entry.sequence);
+            records.push(
+                encode_command(number, &entry.command)
+                    .map_err(TradingServiceError::JournalEncode)?,
+            );
+        }
+        command_journal::append_batch(&mut connection, &sequences, &records)
+            .await
+            .map_err(TradingServiceError::Database)?;
+        sequences.clear();
+        records.clear();
+
+        // The insert commits before the matcher can see any command in this batch.
+        for entry in batch.drain(..) {
+            journaled
+                .send(JournaledCommand(entry))
+                .await
+                .map_err(|_| TradingServiceError::WorkerUnavailable)?;
         }
     }
 
+    Ok(())
+}
+
+impl TradingWorker {
+    async fn recover(&mut self) -> Result<i64, TradingServiceError> {
+        let pending = command_journal::pending(&mut self.connection)
+            .await
+            .map_err(TradingServiceError::Database)?;
+
+        for (sequence, json) in pending {
+            let (number, command) =
+                decode_command(&json).map_err(TradingServiceError::JournalDecode)?;
+            if i64::try_from(number.get()) != Ok(sequence) {
+                return Err(TradingServiceError::JournalSequenceMismatch);
+            }
+            let mut exchange = self.exchange.lock().await;
+            let _outcome =
+                Self::process(&mut self.connection, &mut exchange, sequence, command).await?;
+        }
+
+        command_journal::last_sequence(&mut self.connection)
+            .await
+            .map_err(TradingServiceError::Database)
+    }
+
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<JournaledCommand>,
+    ) -> Result<(), TradingServiceError> {
+        while let Some(JournaledCommand(QueuedCommand {
+            sequence,
+            command,
+            reply,
+        })) = commands.recv().await
+        {
+            let mut exchange = self.exchange.lock().await;
+            let result =
+                Self::process(&mut self.connection, &mut exchange, sequence, command).await?;
+
+            // A caller can disconnect while its command is being processed.
+            let _ = reply.send(result);
+        }
+        Ok(())
+    }
+
     async fn process(
-        &self,
-        sequence: u64,
+        connection: &mut PgConnection,
+        exchange: &mut Exchange,
+        sequence: i64,
         command: EngineCommand,
-    ) -> Result<EngineResult, TradingServiceError> {
-        let mut exchange = self.exchange.lock().await;
+    ) -> Result<Result<EngineResult, TradingServiceError>, TradingServiceError> {
         metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
+        let mut transaction = connection
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let mut attempt = transaction
+            .begin()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        let mut staged_exchange = exchange.clone();
+        // The savepoint lets a rejected command roll back its writes while
+        // the outer transaction still records the rejection.
+        let result = match Self::dispatch(attempt.as_mut(), &mut staged_exchange, command).await {
+            Ok(output) => {
+                attempt
+                    .commit()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                Ok(output)
+            }
+            Err(error) if error.is_command_rejection() => {
+                attempt
+                    .rollback()
+                    .await
+                    .map_err(TradingServiceError::Database)?;
+                Err(error)
+            }
+            Err(error) => return Err(error),
+        };
+
+        command_journal::finish(transaction.as_mut(), sequence, result.is_ok())
+            .await
+            .map_err(TradingServiceError::Database)?;
+        transaction
+            .commit()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        if result.is_ok() {
+            *exchange = staged_exchange;
+        }
+        Ok(result)
+    }
+
+    async fn dispatch(
+        connection: &mut PgConnection,
+        exchange: &mut Exchange,
+        command: EngineCommand,
+    ) -> Result<EngineResult, TradingServiceError> {
         match command {
-            EngineCommand::Limit(order) => self
-                .place_limit_order(&mut exchange, order)
+            EngineCommand::Limit(order) => Self::place_limit_order(connection, exchange, order)
                 .await
                 .map(EngineResult::Placed),
-            EngineCommand::Market(order) => self
-                .place_market_order(&mut exchange, order)
+            EngineCommand::Market(order) => Self::place_market_order(connection, exchange, order)
                 .await
                 .map(EngineResult::Placed),
-            EngineCommand::StopLimit(order) => self
-                .place_stop_limit_order(&mut exchange, order)
-                .await
-                .map(EngineResult::Placed),
-            EngineCommand::Cancel(cancel) => self
-                .cancel_order(&mut exchange, cancel)
+            EngineCommand::StopLimit(order) => {
+                Self::place_stop_limit_order(connection, exchange, order)
+                    .await
+                    .map(EngineResult::Placed)
+            }
+            EngineCommand::Cancel(cancel) => Self::cancel_order(connection, exchange, cancel)
                 .await
                 .map(EngineResult::Cancelled),
         }
@@ -409,8 +575,8 @@ impl TradingWorker {
     }
 
     async fn place_limit_order(
-        &self,
-        live_exchange: &mut Exchange,
+        connection: &mut PgConnection,
+        staged_exchange: &mut Exchange,
         command: PlaceLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceLimitOrder {
@@ -425,15 +591,7 @@ impl TradingWorker {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
+        let user = users::find_by_id(&mut *connection, database_user_id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownUser)?;
@@ -442,7 +600,7 @@ impl TradingWorker {
             return Err(TradingServiceError::UserDisabled);
         }
 
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
+        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownBaseAsset)?;
@@ -451,7 +609,7 @@ impl TradingWorker {
             return Err(TradingServiceError::BaseAssetDisabled);
         }
 
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownQuoteAsset)?;
@@ -460,7 +618,7 @@ impl TradingWorker {
             return Err(TradingServiceError::QuoteAssetDisabled);
         }
 
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
+        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownMarket)?;
@@ -519,12 +677,12 @@ impl TradingWorker {
             closed_at,
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
+        orders::insert(&mut *connection, &order_insert)
             .await
             .map_err(TradingServiceError::Database)?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
+            &mut *connection,
             &result,
             &pair,
             base_asset.id,
@@ -533,17 +691,12 @@ impl TradingWorker {
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
         Ok(result)
     }
 
     async fn place_market_order(
-        &self,
-        live_exchange: &mut Exchange,
+        connection: &mut PgConnection,
+        staged_exchange: &mut Exchange,
         command: PlaceMarketOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceMarketOrder {
@@ -556,15 +709,7 @@ impl TradingWorker {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
+        let user = users::find_by_id(&mut *connection, database_user_id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownUser)?;
@@ -573,7 +718,7 @@ impl TradingWorker {
             return Err(TradingServiceError::UserDisabled);
         }
 
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
+        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownBaseAsset)?;
@@ -582,7 +727,7 @@ impl TradingWorker {
             return Err(TradingServiceError::BaseAssetDisabled);
         }
 
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownQuoteAsset)?;
@@ -591,7 +736,7 @@ impl TradingWorker {
             return Err(TradingServiceError::QuoteAssetDisabled);
         }
 
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
+        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownMarket)?;
@@ -664,12 +809,12 @@ impl TradingWorker {
             closed_at: Some(Utc::now()),
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
+        orders::insert(&mut *connection, &order_insert)
             .await
             .map_err(TradingServiceError::Database)?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
+            &mut *connection,
             &result,
             &pair,
             base_asset.id,
@@ -678,17 +823,12 @@ impl TradingWorker {
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
         Ok(result)
     }
 
     async fn place_stop_limit_order(
-        &self,
-        live_exchange: &mut Exchange,
+        connection: &mut PgConnection,
+        staged_exchange: &mut Exchange,
         command: PlaceStopLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceStopLimitOrder {
@@ -704,15 +844,7 @@ impl TradingWorker {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
+        let user = users::find_by_id(&mut *connection, database_user_id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownUser)?;
@@ -721,7 +853,7 @@ impl TradingWorker {
             return Err(TradingServiceError::UserDisabled);
         }
 
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
+        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownBaseAsset)?;
@@ -730,7 +862,7 @@ impl TradingWorker {
             return Err(TradingServiceError::BaseAssetDisabled);
         }
 
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownQuoteAsset)?;
@@ -739,7 +871,7 @@ impl TradingWorker {
             return Err(TradingServiceError::QuoteAssetDisabled);
         }
 
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
+        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownMarket)?;
@@ -792,12 +924,12 @@ impl TradingWorker {
             closed_at: None,
         };
 
-        orders::insert(transaction.as_mut(), &order_insert)
+        orders::insert(&mut *connection, &order_insert)
             .await
             .map_err(TradingServiceError::Database)?;
 
         Self::persist_placement_result(
-            transaction.as_mut(),
+            &mut *connection,
             &result,
             &pair,
             base_asset.id,
@@ -806,17 +938,12 @@ impl TradingWorker {
         )
         .await?;
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-        *live_exchange = staged_exchange;
         Ok(result)
     }
 
     async fn cancel_order(
-        &self,
-        live_exchange: &mut Exchange,
+        connection: &mut PgConnection,
+        staged_exchange: &mut Exchange,
         command: CancelOrder,
     ) -> Result<OrderCancellationResult, TradingServiceError> {
         let CancelOrder {
@@ -828,15 +955,7 @@ impl TradingWorker {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut staged_exchange = live_exchange.clone();
-
-        let mut transaction = self
-            .db
-            .begin()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        let user = users::find_by_id(transaction.as_mut(), database_user_id)
+        let user = users::find_by_id(&mut *connection, database_user_id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownUser)?;
@@ -845,7 +964,7 @@ impl TradingWorker {
             return Err(TradingServiceError::UserDisabled);
         }
 
-        let base_asset = assets::find_by_symbol(transaction.as_mut(), pair.base())
+        let base_asset = assets::find_by_symbol(&mut *connection, pair.base())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownBaseAsset)?;
@@ -854,7 +973,7 @@ impl TradingWorker {
             return Err(TradingServiceError::BaseAssetDisabled);
         }
 
-        let quote_asset = assets::find_by_symbol(transaction.as_mut(), pair.quote())
+        let quote_asset = assets::find_by_symbol(&mut *connection, pair.quote())
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownQuoteAsset)?;
@@ -863,7 +982,7 @@ impl TradingWorker {
             return Err(TradingServiceError::QuoteAssetDisabled);
         }
 
-        let market = markets::find_by_assets(transaction.as_mut(), base_asset.id, quote_asset.id)
+        let market = markets::find_by_assets(&mut *connection, base_asset.id, quote_asset.id)
             .await
             .map_err(TradingServiceError::Database)?
             .ok_or(TradingServiceError::UnknownMarket)?;
@@ -898,7 +1017,7 @@ impl TradingWorker {
             sequence_number,
         };
 
-        orders::update(transaction.as_mut(), &order_update)
+        orders::update(&mut *connection, &order_update)
             .await
             .map_err(TradingServiceError::Database)?;
 
@@ -938,7 +1057,7 @@ impl TradingWorker {
                 trade_id: None,
             };
 
-            balance_movements::insert(transaction.as_mut(), &movement_insert)
+            balance_movements::insert(&mut *connection, &movement_insert)
                 .await
                 .map_err(TradingServiceError::Database)?;
         }
@@ -956,7 +1075,7 @@ impl TradingWorker {
             };
 
             balances::upsert(
-                transaction.as_mut(),
+                &mut *connection,
                 snapshot_user_id,
                 asset_id,
                 snapshot.available(),
@@ -966,12 +1085,6 @@ impl TradingWorker {
             .map_err(TradingServiceError::Database)?;
         }
 
-        transaction
-            .commit()
-            .await
-            .map_err(TradingServiceError::Database)?;
-
-        *live_exchange = staged_exchange;
         Ok(result)
     }
 }
@@ -979,10 +1092,12 @@ impl TradingWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::command_record::{decode_command, encode_command};
     use crate::domain::{
         asset::{Asset, AssetSymbol},
         primitives::AssetAmount,
     };
+    use std::num::NonZeroU64;
 
     #[tokio::test]
     async fn queue_pairs_each_command_with_its_sequence_and_reply() {
@@ -1152,14 +1267,19 @@ mod tests {
         let mut first = initial_exchange();
         let mut second = initial_exchange();
         for (sequence, command) in &commands {
+            let sequence = NonZeroU64::new(*sequence).unwrap();
+            let json = encode_command(sequence, command).unwrap();
+            let (decoded_sequence, decoded_command) = decode_command(&json).unwrap();
+            assert_eq!(decoded_sequence, sequence);
+
             let result = apply_command(&mut first, command);
             assert_eq!(
                 result,
-                apply_command(&mut second, command),
+                apply_command(&mut second, &decoded_command),
                 "command {sequence}"
             );
 
-            match (sequence, result) {
+            match (sequence.get(), result) {
                 (1 | 5, Ok(EngineResult::Placed(order))) => assert!(order.trades().is_empty()),
                 (2, Ok(EngineResult::Placed(order))) => {
                     assert_eq!(order.trades().len(), 1);

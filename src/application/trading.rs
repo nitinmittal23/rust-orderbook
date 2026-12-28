@@ -1,6 +1,12 @@
 use chrono::Utc;
 use sqlx::{PgConnection, PgPool, types::BigDecimal};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -89,6 +95,7 @@ impl EngineResult {
 #[derive(Clone)]
 pub struct TradingService {
     exchange: Arc<Mutex<Exchange>>,
+    last_command_sequence: Arc<AtomicU64>,
     db: PgPool,
 }
 
@@ -104,6 +111,7 @@ pub enum TradingServiceError {
     MarketDisabled,
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
+    CommandSequenceExhausted,
     BaseAssetDisabled,
     QuoteAssetDisabled,
 }
@@ -121,29 +129,50 @@ fn order_status_name(status: OrderStatus) -> &'static str {
 
 impl TradingService {
     pub fn new(exchange: Arc<Mutex<Exchange>>, db: PgPool) -> Self {
-        Self { exchange, db }
+        Self {
+            exchange,
+            last_command_sequence: Arc::new(AtomicU64::new(0)),
+            db,
+        }
+    }
+
+    fn next_command_sequence(&self) -> Result<u64, TradingServiceError> {
+        let previous = self
+            .last_command_sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |sequence| {
+                sequence.checked_add(1)
+            })
+            .map_err(|_| TradingServiceError::CommandSequenceExhausted)?;
+
+        Ok(previous + 1)
     }
 
     pub async fn execute(
         &self,
         command: EngineCommand,
     ) -> Result<EngineResult, TradingServiceError> {
+        // Number commands once they have the same lock that protects matching.
+        let mut exchange = self.exchange.lock().await;
+        let sequence = self.next_command_sequence()?;
+        metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
+
         match command {
             EngineCommand::Limit(order) => self
-                .place_limit_order(order)
+                .place_limit_order(&mut exchange, order)
                 .await
                 .map(EngineResult::Placed),
             EngineCommand::Market(order) => self
-                .place_market_order(order)
+                .place_market_order(&mut exchange, order)
                 .await
                 .map(EngineResult::Placed),
             EngineCommand::StopLimit(order) => self
-                .place_stop_limit_order(order)
+                .place_stop_limit_order(&mut exchange, order)
                 .await
                 .map(EngineResult::Placed),
-            EngineCommand::Cancel(cancel) => {
-                self.cancel_order(cancel).await.map(EngineResult::Cancelled)
-            }
+            EngineCommand::Cancel(cancel) => self
+                .cancel_order(&mut exchange, cancel)
+                .await
+                .map(EngineResult::Cancelled),
         }
     }
 
@@ -336,6 +365,7 @@ impl TradingService {
 
     async fn place_limit_order(
         &self,
+        live_exchange: &mut Exchange,
         command: PlaceLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceLimitOrder {
@@ -350,7 +380,6 @@ impl TradingService {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut live_exchange = self.exchange.lock().await;
         let mut staged_exchange = live_exchange.clone();
 
         let mut transaction = self
@@ -469,6 +498,7 @@ impl TradingService {
 
     async fn place_market_order(
         &self,
+        live_exchange: &mut Exchange,
         command: PlaceMarketOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceMarketOrder {
@@ -481,7 +511,6 @@ impl TradingService {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut live_exchange = self.exchange.lock().await;
         let mut staged_exchange = live_exchange.clone();
 
         let mut transaction = self
@@ -614,6 +643,7 @@ impl TradingService {
 
     async fn place_stop_limit_order(
         &self,
+        live_exchange: &mut Exchange,
         command: PlaceStopLimitOrder,
     ) -> Result<OrderPlacementResult, TradingServiceError> {
         let PlaceStopLimitOrder {
@@ -629,7 +659,6 @@ impl TradingService {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut live_exchange = self.exchange.lock().await;
         let mut staged_exchange = live_exchange.clone();
 
         let mut transaction = self
@@ -742,6 +771,7 @@ impl TradingService {
 
     async fn cancel_order(
         &self,
+        live_exchange: &mut Exchange,
         command: CancelOrder,
     ) -> Result<OrderCancellationResult, TradingServiceError> {
         let CancelOrder {
@@ -753,7 +783,6 @@ impl TradingService {
         let database_user_id = i64::try_from(user_id.value())
             .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
 
-        let mut live_exchange = self.exchange.lock().await;
         let mut staged_exchange = live_exchange.clone();
 
         let mut transaction = self

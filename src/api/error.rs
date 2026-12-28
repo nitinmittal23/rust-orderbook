@@ -154,7 +154,8 @@ impl From<TradingServiceError> for ApiError {
             }
 
             TradingServiceError::IdentifierOutOfRange
-            | TradingServiceError::UnexpectedEngineOutput => {
+            | TradingServiceError::UnexpectedEngineOutput
+            | TradingServiceError::CommandSequenceExhausted => {
                 Self::internal("TRADING_SERVICE_ERROR", "order could not be processed")
             }
         }

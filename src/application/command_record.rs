@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
 use crate::{
-    application::trading::{
-        CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
+    application::{
+        admin::DepositFunds,
+        trading::{
+            CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
+        },
     },
     domain::{
         asset::AssetSymbol,
@@ -25,6 +28,13 @@ enum CommandRecord {
         base: String,
         quote: String,
         action: Action,
+    },
+    DepositV1 {
+        sequence: NonZeroU64,
+        reference_id: String,
+        user_id: u64,
+        asset: String,
+        amount: u128,
     },
 }
 
@@ -69,6 +79,7 @@ enum MarketAction {
 pub enum CommandRecordError {
     Json(serde_json::Error),
     InvalidPair,
+    InvalidAsset,
     InvalidPrice,
 }
 
@@ -127,6 +138,15 @@ pub fn encode_command(
                 order_id: cancel.order_id.value(),
             },
         ),
+        EngineCommand::Deposit(deposit) => {
+            return serde_json::to_string(&CommandRecord::DepositV1 {
+                sequence,
+                reference_id: deposit.reference_id.clone(),
+                user_id: deposit.user_id.value(),
+                asset: deposit.asset.as_str().to_owned(),
+                amount: deposit.amount.value(),
+            });
+        }
     };
 
     serde_json::to_string(&CommandRecord::V1 {
@@ -139,13 +159,34 @@ pub fn encode_command(
 }
 
 pub fn decode_command(json: &str) -> Result<(NonZeroU64, EngineCommand), CommandRecordError> {
-    let CommandRecord::V1 {
-        sequence,
-        user_id,
-        base,
-        quote,
-        action,
-    } = serde_json::from_str(json).map_err(CommandRecordError::Json)?;
+    let record = serde_json::from_str(json).map_err(CommandRecordError::Json)?;
+    let (sequence, user_id, base, quote, action) = match record {
+        CommandRecord::V1 {
+            sequence,
+            user_id,
+            base,
+            quote,
+            action,
+        } => (sequence, user_id, base, quote, action),
+        CommandRecord::DepositV1 {
+            sequence,
+            reference_id,
+            user_id,
+            asset,
+            amount,
+        } => {
+            let asset = AssetSymbol::new(&asset).map_err(|_| CommandRecordError::InvalidAsset)?;
+            return Ok((
+                sequence,
+                EngineCommand::Deposit(DepositFunds {
+                    reference_id,
+                    user_id: UserId::new(user_id),
+                    asset,
+                    amount: AssetAmount::new(amount),
+                }),
+            ));
+        }
+    };
 
     let base = AssetSymbol::new(&base).map_err(|_| CommandRecordError::InvalidPair)?;
     let quote = AssetSymbol::new(&quote).map_err(|_| CommandRecordError::InvalidPair)?;
@@ -252,6 +293,27 @@ mod tests {
             assert_eq!(decoded.user_id, UserId::new(7));
             assert_eq!(decoded.pair, pair);
         }
+    }
+
+    #[test]
+    fn deposit_record_round_trips_the_reference_and_exact_amount() {
+        let sequence = NonZeroU64::new(8).unwrap();
+        let command = EngineCommand::Deposit(DepositFunds {
+            reference_id: "reference-7".into(),
+            user_id: UserId::new(10),
+            asset: AssetSymbol::new("USD").unwrap(),
+            amount: AssetAmount::new(u128::MAX),
+        });
+        let json = encode_command(sequence, &command).unwrap();
+        let (decoded_sequence, EngineCommand::Deposit(deposit)) = decode_command(&json).unwrap()
+        else {
+            panic!("expected a deposit");
+        };
+        assert_eq!(decoded_sequence, sequence);
+        assert_eq!(deposit.reference_id, "reference-7");
+        assert_eq!(deposit.user_id, UserId::new(10));
+        assert_eq!(deposit.asset.as_str(), "USD");
+        assert_eq!(deposit.amount, AssetAmount::new(u128::MAX));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     application::{
+        admin::DepositFunds,
         candle_interval::CandleInterval,
         trading::{
             CancelOrder, EngineCommand, PlaceLimitOrder, PlaceMarketOrder, PlaceStopLimitOrder,
@@ -774,10 +775,15 @@ pub async fn deposit_asset(
     let amount = AssetAmount::new(amount_atomic);
 
     let record = state
-        .admin_service
-        .deposit(&request.reference_id, user_id, &asset_symbol, amount)
-        .await
-        .map_err(ApiError::from)?;
+        .trading_service
+        .execute(EngineCommand::Deposit(DepositFunds {
+            reference_id: request.reference_id,
+            user_id,
+            asset: asset_symbol.clone(),
+            amount,
+        }))
+        .await?
+        .into_deposit()?;
 
     let response = DepositAssetResponse {
         id: record.id.to_string(),

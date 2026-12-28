@@ -389,16 +389,6 @@ impl Ledger {
         })
     }
 
-    pub(crate) fn apply_movements(
-        &mut self,
-        movements: &[BalanceMovement],
-    ) -> Result<(), LedgerError> {
-        let mut draft = self.draft();
-        draft.apply_movements(movements)?;
-        draft.into_changes().publish(self);
-        Ok(())
-    }
-
     pub(crate) fn snapshots_for_movements(
         &self,
         movements: &[BalanceMovement],

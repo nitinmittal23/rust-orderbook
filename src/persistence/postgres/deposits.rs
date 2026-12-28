@@ -11,7 +11,7 @@ pub struct DepositInsert {
     pub status: String,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, FromRow, PartialEq, Eq)]
 pub struct DepositRecord {
     pub id: Uuid,
     pub reference_id: String,

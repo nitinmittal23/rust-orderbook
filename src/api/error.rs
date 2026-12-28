@@ -126,6 +126,7 @@ impl From<TradingServiceError> for ApiError {
     fn from(error: TradingServiceError) -> Self {
         match error {
             TradingServiceError::Exchange(error) => Self::from(error),
+            TradingServiceError::Deposit(error) => Self::from(error),
 
             TradingServiceError::UnknownUser => Self::not_found("USER_NOT_FOUND", "user not found"),
 

@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::{
     accounting::ledger::{BalanceMovementReason, BalanceSnapshot},
     application::{
+        admin::{AdminService, AdminServiceError, DepositFunds},
         balance_mapping::{delta_to_big_decimal, movement_type},
         command_record::{CommandRecordError, decode_command, encode_command},
     },
@@ -31,6 +32,7 @@ use crate::{
         balance_movements::{self, BalanceMovementInsert},
         balances::{self, BalanceWrite},
         command_journal,
+        deposits::DepositRecord,
         markets::{self, MarketStateUpdate},
         orders::{self, OrderInsert, OrderStateUpdate},
         trades::{self, TradeInsert},
@@ -74,22 +76,24 @@ pub enum EngineCommand {
     Market(PlaceMarketOrder),
     StopLimit(PlaceStopLimitOrder),
     Cancel(CancelOrder),
+    Deposit(DepositFunds),
 }
 
 impl EngineCommand {
-    fn user_and_pair(&self) -> (UserId, &TradingPair) {
+    fn user_and_pair(&self) -> Option<(UserId, &TradingPair)> {
         match self {
-            Self::Limit(order) => (order.user_id, &order.pair),
-            Self::Market(order) => (order.user_id, &order.pair),
-            Self::StopLimit(order) => (order.user_id, &order.pair),
-            Self::Cancel(order) => (order.user_id, &order.pair),
+            Self::Limit(order) => Some((order.user_id, &order.pair)),
+            Self::Market(order) => Some((order.user_id, &order.pair)),
+            Self::StopLimit(order) => Some((order.user_id, &order.pair)),
+            Self::Cancel(order) => Some((order.user_id, &order.pair)),
+            Self::Deposit(_) => None,
         }
     }
 
     fn prepare<'a>(
         &self,
         exchange: &'a mut Exchange,
-    ) -> Result<PreparedTrade<'a, EngineResult>, ExchangeError> {
+    ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
         match self {
             Self::Limit(order) => exchange
                 .prepare_limit_order(
@@ -116,7 +120,9 @@ impl EngineCommand {
             Self::Cancel(cancel) => exchange
                 .prepare_cancellation(cancel.user_id, &cancel.pair, cancel.order_id)
                 .map(|trade| trade.map_result(EngineResult::Cancelled)),
+            Self::Deposit(_) => return Err(TradingServiceError::UnexpectedEngineOutput),
         }
+        .map_err(TradingServiceError::Exchange)
     }
 }
 
@@ -124,20 +130,28 @@ impl EngineCommand {
 pub enum EngineResult {
     Placed(OrderPlacementResult),
     Cancelled(OrderCancellationResult),
+    Deposited(DepositRecord),
 }
 
 impl EngineResult {
     pub fn into_placement(self) -> Result<OrderPlacementResult, TradingServiceError> {
         match self {
             Self::Placed(result) => Ok(result),
-            Self::Cancelled(_) => Err(TradingServiceError::UnexpectedEngineOutput),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
         }
     }
 
     pub fn into_cancellation(self) -> Result<OrderCancellationResult, TradingServiceError> {
         match self {
             Self::Cancelled(result) => Ok(result),
-            Self::Placed(_) => Err(TradingServiceError::UnexpectedEngineOutput),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
+        }
+    }
+
+    pub fn into_deposit(self) -> Result<DepositRecord, TradingServiceError> {
+        match self {
+            Self::Deposited(record) => Ok(record),
+            _ => Err(TradingServiceError::UnexpectedEngineOutput),
         }
     }
 }
@@ -178,6 +192,7 @@ struct TradingWorker {
 #[derive(Debug)]
 pub enum TradingServiceError {
     Exchange(ExchangeError),
+    Deposit(AdminServiceError),
     Database(sqlx::Error),
     UnknownUser,
     UserDisabled,
@@ -202,6 +217,16 @@ impl TradingServiceError {
             Self::Database(sqlx::Error::Database(error)) => {
                 error.constraint() == Some("orders_user_client_id_unique")
             }
+            Self::Deposit(
+                AdminServiceError::UnknownUser
+                | AdminServiceError::UserDisabled
+                | AdminServiceError::UnknownAsset
+                | AdminServiceError::AssetDisabled
+                | AdminServiceError::IdentifierOutOfRange
+                | AdminServiceError::InvalidDepositReference
+                | AdminServiceError::DepositReferenceConflict
+                | AdminServiceError::Exchange(ExchangeError::Ledger(_)),
+            ) => true,
             Self::Exchange(
                 ExchangeError::SettlementInvariantViolation | ExchangeError::OrderIdExhausted,
             ) => false,
@@ -446,7 +471,18 @@ impl TradingWorker {
         exchange: &'a mut Exchange,
         command: EngineCommand,
     ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {
-        let (user_id, pair) = command.user_and_pair();
+        let command = match command {
+            EngineCommand::Deposit(deposit) => {
+                return AdminService::prepare_deposit(connection, exchange, deposit)
+                    .await
+                    .map(|prepared| prepared.map_result(EngineResult::Deposited))
+                    .map_err(TradingServiceError::Deposit);
+            }
+            order => order,
+        };
+        let (user_id, pair) = command
+            .user_and_pair()
+            .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
         let started = Instant::now();
         let context = Self::load_trading_context(connection, user_id, pair).await;
         record_stage_duration("validation", started.elapsed());
@@ -455,7 +491,7 @@ impl TradingWorker {
         let started = Instant::now();
         let trade = command.prepare(exchange);
         record_stage_duration("matching", started.elapsed());
-        let trade = trade.map_err(TradingServiceError::Exchange)?;
+        let trade = trade?;
 
         let started = Instant::now();
         let persisted = match (command, trade.result()) {
@@ -1242,12 +1278,19 @@ mod tests {
             let (decoded_sequence, decoded_command) = decode_command(&json).unwrap();
             assert_eq!(decoded_sequence, sequence);
 
-            let result = command.prepare(&mut first).map(PreparedTrade::publish);
+            let apply = |exchange: &mut Exchange, command: &EngineCommand| {
+                command
+                    .prepare(exchange)
+                    .map(PreparedTrade::publish)
+                    .map_err(|error| match error {
+                        TradingServiceError::Exchange(error) => error,
+                        _ => panic!("unexpected error preparing order: {error:?}"),
+                    })
+            };
+            let result = apply(&mut first, command);
             assert_eq!(
                 result,
-                decoded_command
-                    .prepare(&mut second)
-                    .map(PreparedTrade::publish),
+                apply(&mut second, &decoded_command),
                 "command {sequence}"
             );
 

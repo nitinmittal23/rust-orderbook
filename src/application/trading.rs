@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     accounting::ledger::{BalanceMovementReason, BalanceSnapshot},
+    api::order_receipt::ReceiptContext,
     application::{
         admin::{AdminService, AdminServiceError, CreateAsset, CreateMarket, DepositFunds},
         balance_mapping::{delta_to_big_decimal, movement_type},
@@ -214,6 +215,7 @@ const JOURNAL_BATCH_SIZE: usize = 32;
 
 struct QueuedCommand {
     enqueued_at: Instant,
+    request: Option<(i64, Uuid)>,
     sequence: i64,
     command: EngineCommand,
     reply: oneshot::Sender<Result<EngineResult, TradingServiceError>>,
@@ -249,7 +251,18 @@ type CommandOutcome = Result<EngineResult, TradingServiceError>;
 struct SettlementRequest {
     sequence: i64,
     work: SettlementWork,
-    reply: oneshot::Sender<CommandOutcome>,
+    reply: oneshot::Sender<SettlementOutcomes>,
+}
+
+struct SettlementOutcomes {
+    first: CommandOutcome,
+    second: Option<CommandOutcome>,
+}
+
+struct FollowingOrder {
+    sequence: i64,
+    preparation: OrderPreparation,
+    receipt: Option<ReceiptContext>,
 }
 
 struct PendingOrder {
@@ -258,6 +271,7 @@ struct PendingOrder {
 }
 
 type OrderPreparation = Result<PendingOrder, TradingServiceError>;
+type SettledOrder = Result<(ExchangeChanges, EngineResult), TradingServiceError>;
 
 struct BufferedCommand {
     command: JournaledCommand,
@@ -265,7 +279,11 @@ struct BufferedCommand {
 }
 
 enum SettlementWork {
-    Order(OrderPreparation),
+    Orders {
+        first: OrderPreparation,
+        first_receipt: Option<ReceiptContext>,
+        second: Option<Box<FollowingOrder>>,
+    },
     Administration {
         exchange: OwnedMutexGuard<Exchange>,
         command: EngineCommand,
@@ -290,6 +308,7 @@ pub enum TradingServiceError {
     UnknownMarket,
     MarketDisabled,
     DuplicateClientOrderId,
+    DuplicateRequestId,
     IdentifierOutOfRange,
     UnexpectedEngineOutput,
     CommandSequenceExhausted,
@@ -409,6 +428,24 @@ impl TradingService {
         &self,
         command: EngineCommand,
     ) -> Result<EngineResult, TradingServiceError> {
+        self.execute_with_request_id(command, None).await
+    }
+
+    pub(crate) async fn execute_with_request_id(
+        &self,
+        command: EngineCommand,
+        request_id: Option<Uuid>,
+    ) -> Result<EngineResult, TradingServiceError> {
+        let request = if let Some(request_id) = request_id {
+            let (user, _, _) = command
+                .order_details()
+                .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
+            let user_id = i64::try_from(user.value())
+                .map_err(|_| TradingServiceError::IdentifierOutOfRange)?;
+            Some((user_id, request_id))
+        } else {
+            None
+        };
         let started = Instant::now();
         let (reply, response) = oneshot::channel();
 
@@ -427,6 +464,7 @@ impl TradingService {
             *last_sequence = sequence;
             slot.send(QueuedCommand {
                 enqueued_at: Instant::now(),
+                request,
                 sequence,
                 command,
                 reply,
@@ -447,6 +485,8 @@ async fn write_journal(
     let mut batch = Vec::with_capacity(JOURNAL_BATCH_SIZE);
     let mut sequences = Vec::with_capacity(JOURNAL_BATCH_SIZE);
     let mut records = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut user_ids = Vec::with_capacity(JOURNAL_BATCH_SIZE);
+    let mut request_ids = Vec::with_capacity(JOURNAL_BATCH_SIZE);
 
     while commands.recv_many(&mut batch, JOURNAL_BATCH_SIZE).await != 0 {
         let started = Instant::now();
@@ -457,20 +497,38 @@ async fn write_journal(
                 .and_then(NonZeroU64::new)
                 .ok_or(TradingServiceError::JournalSequenceMismatch)?;
             sequences.push(entry.sequence);
+            user_ids.push(entry.request.map(|(user, _)| user));
+            request_ids.push(entry.request.map(|(_, id)| id));
             records.push(
                 encode_command(number, &entry.command)
                     .map_err(TradingServiceError::JournalEncode)?,
             );
         }
-        let written = command_journal::append_batch(&mut connection, &sequences, &records).await;
+        let written = command_journal::append_batch(
+            &mut connection,
+            &sequences,
+            &records,
+            &user_ids,
+            &request_ids,
+        )
+        .await;
         let committed_at = Instant::now();
         record_stage_duration("journal_batch", committed_at.duration_since(started));
-        written.map_err(TradingServiceError::Database)?;
+        let mut written = written.map_err(TradingServiceError::Database)?;
+        written.sort_unstable();
         sequences.clear();
         records.clear();
+        user_ids.clear();
+        request_ids.clear();
 
         // The insert commits before the matcher can see any command in this batch.
         for entry in batch.drain(..) {
+            if written.binary_search(&entry.sequence).is_err() {
+                let _ = entry
+                    .reply
+                    .send(Err(TradingServiceError::DuplicateRequestId));
+                continue;
+            }
             journaled
                 .send(JournaledCommand {
                     committed_at,
@@ -490,15 +548,24 @@ impl TradingWorker {
             .await
             .map_err(TradingServiceError::Database)?;
 
-        for (sequence, json) in pending {
+        for (sequence, json, tracked) in pending {
             let (number, command) =
                 decode_command(&json).map_err(TradingServiceError::JournalDecode)?;
             if i64::try_from(number.get()) != Ok(sequence) {
                 return Err(TradingServiceError::JournalSequenceMismatch);
             }
             let mut exchange = self.exchange.lock().await;
-            let _outcome =
-                Self::process(&mut self.connection, &mut exchange, sequence, command).await?;
+            let receipt = tracked
+                .then(|| ReceiptContext::capture(&command, &exchange))
+                .flatten();
+            let _outcome = Self::process(
+                &mut self.connection,
+                &mut exchange,
+                sequence,
+                command,
+                receipt,
+            )
+            .await?;
         }
 
         command_journal::last_sequence(&mut self.connection)
@@ -530,12 +597,14 @@ impl TradingWorker {
             let QueuedCommand {
                 sequence,
                 command,
+                request,
                 reply,
                 ..
             } = current.entry;
-            metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
             let result = if command.order_details().is_some() {
+                let first_receipt =
+                    request.and_then(|_| ReceiptContext::capture(&command, &working));
                 let pending = match prepared {
                     Some(pending) => pending,
                     None => Self::stage_order(&mut validation, &mut working, command, false).await,
@@ -547,27 +616,82 @@ impl TradingWorker {
                     .and_then(|order| order.settlement.command.client_order_key())
                     .map(|(user, id)| (user, id.to_owned()));
 
-                let confirmation =
-                    Self::submit_settlement(&settlements, sequence, SettlementWork::Order(pending))
-                        .await?;
-                let (confirmed, mut next) = Self::wait_with_lookahead(
-                    confirmation,
-                    &mut commands,
-                    &mut validation,
-                    &mut working,
-                    pending_key.as_ref().map(|(user, id)| (*user, id.as_str())),
+                let ready = commands.try_recv().ok();
+                let pending_key = pending_key.as_ref().map(|(user, id)| (*user, id.as_str()));
+                let mut following = None;
+                let mut following_advanced = false;
+                if let Some(next) = ready {
+                    record_stage_duration("matcher_queue", next.committed_at.elapsed());
+                    if next.entry.command.order_details().is_some() {
+                        let pending_duplicate = pending_key.is_some()
+                            && next.entry.command.client_order_key() == pending_key;
+                        let preparation = Self::stage_order(
+                            &mut validation,
+                            &mut working,
+                            next.entry.command.clone(),
+                            pending_duplicate,
+                        )
+                        .await;
+                        following_advanced = preparation.is_ok();
+                        following = Some(Box::new(FollowingOrder {
+                            sequence: next.entry.sequence,
+                            preparation,
+                            receipt: next.entry.request.and_then(|_| {
+                                ReceiptContext::capture(&next.entry.command, &working)
+                            }),
+                        }));
+                    }
+                    buffered = Some(BufferedCommand {
+                        command: next,
+                        prepared: None,
+                    });
+                }
+
+                let batched = following.is_some();
+                let confirmation = Self::submit_settlement(
+                    &settlements,
+                    sequence,
+                    SettlementWork::Orders {
+                        first: pending,
+                        first_receipt,
+                        second: following,
+                    },
                 )
                 .await?;
+                let confirmed = if batched || buffered.is_some() {
+                    confirmation
+                        .await
+                        .map_err(|_| TradingServiceError::WorkerUnavailable)?
+                } else {
+                    let (outcomes, next) = Self::wait_with_lookahead(
+                        confirmation,
+                        &mut commands,
+                        &mut validation,
+                        &mut working,
+                        pending_key,
+                    )
+                    .await?;
+                    buffered = next;
+                    outcomes
+                };
 
-                if advanced && confirmed.is_err() {
-                    // The next order may have matched against the rejected change.
+                if (advanced && confirmed.first.is_err())
+                    || (following_advanced && confirmed.second.as_ref().is_some_and(Result::is_err))
+                {
                     working = exchange.lock().await.clone();
-                    if let Some(next) = &mut next {
+                    if let Some(next) = &mut buffered {
                         next.prepared = None;
                     }
                 }
-                buffered = next;
-                confirmed
+                if let Some(second) = confirmed.second {
+                    let next = buffered
+                        .take()
+                        .ok_or(TradingServiceError::UnexpectedEngineOutput)?;
+                    let _ = reply.send(confirmed.first);
+                    let _ = next.command.entry.reply.send(second);
+                    continue;
+                }
+                confirmed.first
             } else {
                 let live = exchange.clone().lock_owned().await;
                 let confirmation = Self::submit_settlement(
@@ -581,7 +705,8 @@ impl TradingWorker {
                 .await?;
                 let result = confirmation
                     .await
-                    .map_err(|_| TradingServiceError::WorkerUnavailable)?;
+                    .map_err(|_| TradingServiceError::WorkerUnavailable)?
+                    .first;
                 if result.is_ok() {
                     working = exchange.lock().await.clone();
                 }
@@ -611,12 +736,12 @@ impl TradingWorker {
     }
 
     async fn wait_with_lookahead(
-        mut confirmation: oneshot::Receiver<CommandOutcome>,
+        mut confirmation: oneshot::Receiver<SettlementOutcomes>,
         commands: &mut mpsc::Receiver<JournaledCommand>,
         validation: &mut PgConnection,
         working: &mut Exchange,
         pending_key: Option<(UserId, &str)>,
-    ) -> Result<(CommandOutcome, Option<BufferedCommand>), TradingServiceError> {
+    ) -> Result<(SettlementOutcomes, Option<BufferedCommand>), TradingServiceError> {
         let next = tokio::select! {
             biased;
             result = &mut confirmation =>
@@ -660,7 +785,7 @@ impl TradingWorker {
         queue: &mpsc::Sender<SettlementRequest>,
         sequence: i64,
         work: SettlementWork,
-    ) -> Result<oneshot::Receiver<CommandOutcome>, TradingServiceError> {
+    ) -> Result<oneshot::Receiver<SettlementOutcomes>, TradingServiceError> {
         let (reply, confirmation) = oneshot::channel();
         queue
             .send(SettlementRequest {
@@ -684,38 +809,98 @@ impl TradingWorker {
             reply,
         }) = requests.recv().await
         {
-            let outcome = match work {
-                SettlementWork::Order(order) => {
-                    match Self::settle_order(&mut connection, sequence, order).await? {
-                        Ok((changes, result)) => {
-                            let mut live = exchange.lock().await;
+            let outcomes = match work {
+                SettlementWork::Orders {
+                    first,
+                    first_receipt,
+                    second,
+                } => {
+                    let (first, second) = Self::settle_orders(
+                        &mut connection,
+                        sequence,
+                        first,
+                        first_receipt,
+                        second,
+                    )
+                    .await?;
+                    let mut live = exchange.lock().await;
+                    SettlementOutcomes {
+                        first: first.map(|(changes, result)| {
                             changes.publish(&mut live);
-                            Ok(result)
-                        }
-                        Err(error) => Err(error),
+                            result
+                        }),
+                        second: second.map(|outcome| {
+                            outcome.map(|(changes, result)| {
+                                changes.publish(&mut live);
+                                result
+                            })
+                        }),
                     }
                 }
                 SettlementWork::Administration {
                     mut exchange,
                     command,
-                } => Self::process(&mut connection, &mut exchange, sequence, command).await?,
+                } => SettlementOutcomes {
+                    first: Self::process(&mut connection, &mut exchange, sequence, command, None)
+                        .await?,
+                    second: None,
+                },
             };
-            let _ = reply.send(outcome);
+            let _ = reply.send(outcomes);
         }
         Ok(())
     }
 
-    async fn settle_order(
+    async fn settle_orders(
         connection: &mut PgConnection,
         sequence: i64,
-        order: Result<PendingOrder, TradingServiceError>,
-    ) -> Result<Result<(ExchangeChanges, EngineResult), TradingServiceError>, TradingServiceError>
-    {
+        first: OrderPreparation,
+        first_receipt: Option<ReceiptContext>,
+        second: Option<Box<FollowingOrder>>,
+    ) -> Result<(SettledOrder, Option<SettledOrder>), TradingServiceError> {
         let mut transaction = connection
             .begin()
             .await
             .map_err(TradingServiceError::Database)?;
-        let outcome = match order {
+        let first_advanced = first.is_ok();
+        let first = Self::save_order(&mut transaction, sequence, first).await?;
+        let second = match second {
+            // An order prepared against a change that failed to save must be recalculated.
+            Some(next) if !first_advanced || first.is_ok() => {
+                let outcome =
+                    Self::save_order(&mut transaction, next.sequence, next.preparation).await?;
+                Some((next.sequence, outcome, next.receipt))
+            }
+            _ => None,
+        };
+        let started = Instant::now();
+        Self::checkpoint_order(&mut transaction, sequence, &first, first_receipt).await?;
+        let second = if let Some((sequence, outcome, receipt)) = second {
+            Self::checkpoint_order(&mut transaction, sequence, &outcome, receipt).await?;
+            Some(outcome)
+        } else {
+            None
+        };
+        transaction
+            .commit()
+            .await
+            .map_err(TradingServiceError::Database)?;
+        record_stage_duration("commit_and_checkpoint", started.elapsed());
+        metrics::histogram!("orderbook_settlement_batch_size").record(if second.is_some() {
+            2.0
+        } else {
+            1.0
+        });
+        Ok((first, second))
+    }
+
+    async fn save_order(
+        transaction: &mut Transaction<'_, Postgres>,
+        sequence: i64,
+        order: OrderPreparation,
+    ) -> Result<SettledOrder, TradingServiceError> {
+        metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
+        match order {
             Ok(PendingOrder {
                 changes,
                 settlement,
@@ -725,16 +910,26 @@ impl TradingWorker {
                     .await
                     .map_err(TradingServiceError::Database)?;
                 let persisted = Self::persist_order_settlement(attempt.as_mut(), settlement).await;
-                Self::finish_attempt(attempt, persisted)
+                Ok(Self::finish_attempt(attempt, persisted)
                     .await?
-                    .map(|result| (changes, result))
+                    .map(|result| (changes, result)))
             }
-            Err(error) if error.is_command_rejection() => Err(error),
-            Err(error) => return Err(error),
-        };
+            Err(error) if error.is_command_rejection() => Ok(Err(error)),
+            Err(error) => Err(error),
+        }
+    }
 
-        Self::commit_outcome(transaction, sequence, outcome.is_ok()).await?;
-        Ok(outcome)
+    async fn checkpoint_order(
+        connection: &mut PgConnection,
+        sequence: i64,
+        outcome: &SettledOrder,
+        receipt: Option<ReceiptContext>,
+    ) -> Result<(), TradingServiceError> {
+        let receipt =
+            receipt.map(|receipt| receipt.render(outcome.as_ref().map(|(_, result)| result)));
+        command_journal::finish(connection, sequence, outcome.is_ok(), receipt)
+            .await
+            .map_err(TradingServiceError::Database)
     }
 
     async fn process(
@@ -742,6 +937,7 @@ impl TradingWorker {
         exchange: &mut Exchange,
         sequence: i64,
         command: EngineCommand,
+        receipt: Option<ReceiptContext>,
     ) -> Result<Result<EngineResult, TradingServiceError>, TradingServiceError> {
         metrics::gauge!("orderbook_trading_command_sequence").set(sequence as f64);
 
@@ -755,7 +951,9 @@ impl TradingWorker {
             .map_err(TradingServiceError::Database)?;
         let outcome = Self::dispatch(attempt.as_mut(), exchange, command).await;
         let outcome = Self::finish_attempt(attempt, outcome).await?;
-        Self::commit_outcome(transaction, sequence, outcome.is_ok()).await?;
+        let receipt = receipt
+            .map(|receipt| receipt.render(outcome.as_ref().map(|prepared| prepared.result())));
+        Self::commit_outcome(transaction, sequence, outcome.is_ok(), receipt).await?;
         Ok(outcome.map(PreparedTrade::publish))
     }
 
@@ -787,9 +985,10 @@ impl TradingWorker {
         mut transaction: Transaction<'_, Postgres>,
         sequence: i64,
         applied: bool,
+        receipt: Option<(i32, String)>,
     ) -> Result<(), TradingServiceError> {
         let started = Instant::now();
-        command_journal::finish(transaction.as_mut(), sequence, applied)
+        command_journal::finish(transaction.as_mut(), sequence, applied, receipt)
             .await
             .map_err(TradingServiceError::Database)?;
         transaction

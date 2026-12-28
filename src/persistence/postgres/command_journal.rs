@@ -1,4 +1,5 @@
 use sqlx::{PgConnection, PgPool, Postgres, pool::PoolConnection};
+use uuid::Uuid;
 
 // A new instance must hold both locks before it recovers or starts processing.
 const TRADING_WORKER_LOCK: i64 = 0x41535452415f4f42;
@@ -35,22 +36,57 @@ pub async fn append_batch(
     connection: &mut PgConnection,
     sequences: &[i64],
     records: &[String],
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO trading_command_journal (sequence, command_json)
-         SELECT sequence, record FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS batch(sequence, record)",
+    user_ids: &[Option<i64>],
+    request_ids: &[Option<Uuid>],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO trading_command_journal (sequence, command_json, request_user_id, request_id)
+         SELECT sequence, record, user_id, request_id
+         FROM UNNEST($1::BIGINT[], $2::TEXT[], $3::BIGINT[], $4::UUID[])
+              WITH ORDINALITY AS batch(sequence, record, user_id, request_id, position)
+         ORDER BY position
+         ON CONFLICT (request_user_id, request_id) DO NOTHING
+         RETURNING sequence",
     )
     .bind(sequences)
     .bind(records)
-    .execute(connection)
-    .await?;
-    Ok(())
+    .bind(user_ids)
+    .bind(request_ids)
+    .fetch_all(connection)
+    .await
 }
 
-pub async fn pending(connection: &mut PgConnection) -> Result<Vec<(i64, String)>, sqlx::Error> {
-    sqlx::query_as("SELECT sequence, command_json FROM trading_command_journal WHERE outcome IS NULL ORDER BY sequence")
-        .fetch_all(connection)
-        .await
+pub async fn pending(
+    connection: &mut PgConnection,
+) -> Result<Vec<(i64, String, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sequence, command_json, request_id IS NOT NULL
+         FROM trading_command_journal WHERE outcome IS NULL ORDER BY sequence",
+    )
+    .fetch_all(connection)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct OrderRequestReceipt {
+    pub outcome: Option<String>,
+    pub response_status: Option<i32>,
+    pub response_json: Option<String>,
+}
+
+pub(crate) async fn find_receipt(
+    db: &PgPool,
+    user_id: i64,
+    request_id: Uuid,
+) -> Result<Option<OrderRequestReceipt>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT outcome, response_status, response_json FROM trading_command_journal
+         WHERE request_user_id = $1 AND request_id = $2",
+    )
+    .bind(user_id)
+    .bind(request_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn last_sequence(connection: &mut PgConnection) -> Result<i64, sqlx::Error> {
@@ -63,13 +99,20 @@ pub async fn finish(
     connection: &mut PgConnection,
     sequence: i64,
     applied: bool,
+    receipt: Option<(i32, String)>,
 ) -> Result<(), sqlx::Error> {
     let outcome = if applied { "applied" } else { "rejected" };
+    let (response_status, response_json) = receipt
+        .map(|(status, json)| (Some(status), Some(json)))
+        .unwrap_or_default();
     let result = sqlx::query(
-        "UPDATE trading_command_journal SET outcome = $2 WHERE sequence = $1 AND outcome IS NULL",
+        "UPDATE trading_command_journal SET outcome = $2, response_status = $3, response_json = $4
+         WHERE sequence = $1 AND outcome IS NULL",
     )
     .bind(sequence)
     .bind(outcome)
+    .bind(response_status)
+    .bind(response_json)
     .execute(connection)
     .await?;
     if result.rows_affected() != 1 {

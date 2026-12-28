@@ -25,10 +25,11 @@ use crate::{
         primitives::{AssetAmount, OrderId, Price, Quantity, UserId},
     },
     exchange::MarketOrderRequest,
+    persistence::postgres::command_journal,
 };
 
 use super::{
-    decimal::{format_decimal, parse_decimal},
+    decimal::parse_decimal,
     dto::{
         AccountBalancesResponse, AccountOrderResponse, AccountOrdersResponse, AccountTradeResponse,
         AccountTradesResponse, AssetResponse, BalanceResponse, BookTickerResponse,
@@ -38,9 +39,10 @@ use super::{
         MarketStatsResponse, MarketSummaryResponse, MarketsResponse, OpenOrderResponse,
         OpenOrdersResponse, OrderPlacementResponse, PlaceLimitOrderRequest,
         PlaceMarketOrderRequest, PlaceStopLimitOrderRequest, PlaceStopLimitOrderResponse,
-        RecentTradeResponse, RecentTradesQuery, RecentTradesResponse, TradeResponse, UserResponse,
+        RecentTradeResponse, RecentTradesQuery, RecentTradesResponse, UserResponse,
     },
     error::ApiError,
+    order_receipt::{self, format_amount as format_response_decimal},
     state::AppState,
 };
 
@@ -149,13 +151,57 @@ fn resolve_client_order_id(value: Option<&str>) -> Result<String, ApiError> {
     }
 }
 
-fn format_response_decimal(value: u128, decimals: u8) -> Result<String, ApiError> {
-    format_decimal(value, decimals).map_err(|_| {
-        ApiError::internal(
-            "DECIMAL_FORMAT_ERROR",
-            "response amount could not be formatted",
-        )
-    })
+fn request_id_from_header(headers: &HeaderMap) -> Result<Option<Uuid>, ApiError> {
+    headers
+        .get("idempotency-key")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request("INVALID_REQUEST_ID", "Idempotency-Key must be a UUID")
+                })
+        })
+        .transpose()
+}
+
+pub async fn order_request_receipt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(request_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let user = user_id_from_header(&headers)?;
+    let user = i64::try_from(user.value())
+        .map_err(|_| ApiError::unauthorized("INVALID_USER_ID", "X-User-Id header is invalid"))?;
+    let receipt = command_journal::find_receipt(&state.db, user, request_id)
+        .await
+        .map_err(|_| ApiError::internal("DATABASE_ERROR", "database operation failed"))?
+        .ok_or_else(|| ApiError::not_found("REQUEST_NOT_FOUND", "order request was not found"))?;
+
+    match (
+        receipt.outcome,
+        receipt.response_status,
+        receipt.response_json,
+    ) {
+        (None, None, None) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"state": "pending"})),
+        )),
+        (Some(state), Some(status), Some(json)) => {
+            let body: serde_json::Value = serde_json::from_str(&json).map_err(|_| {
+                ApiError::internal("INVALID_STORED_RECEIPT", "stored order response is invalid")
+            })?;
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({"state": state, "http_status": status, "body": body})),
+            ))
+        }
+        _ => Err(ApiError::internal(
+            "INVALID_STORED_RECEIPT",
+            "stored order response is incomplete",
+        )),
+    }
 }
 
 pub async fn place_limit_order(
@@ -230,39 +276,15 @@ pub async fn place_limit_order(
     };
     let result = state
         .trading_service
-        .execute(EngineCommand::Limit(command))
+        .execute_with_request_id(
+            EngineCommand::Limit(command),
+            request_id_from_header(&headers)?,
+        )
         .await?
         .into_placement()?;
 
-    let trades = result
-        .trades()
-        .iter()
-        .map(|trade| -> Result<TradeResponse, ApiError> {
-            let taker_side = match trade.taker_side() {
-                Side::Buy => "buy",
-                Side::Sell => "sell",
-            };
-
-            Ok(TradeResponse {
-                maker_order_id: trade.maker_order_id().value().to_string(),
-                taker_order_id: trade.taker_order_id().value().to_string(),
-                taker_side: taker_side.to_string(),
-                price: format_response_decimal(trade.price().value(), quote_decimals)?,
-                quantity: format_response_decimal(trade.quantity().value(), base_decimals)?,
-            })
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-
-    let response = OrderPlacementResponse {
-        order_id: result.order_id().value().to_string(),
-        trades,
-        unfilled_quantity: format_response_decimal(
-            result.unfilled_quantity().value(),
-            base_decimals,
-        )?,
-        client_order_id,
-    };
-
+    let response =
+        order_receipt::placement(&result, client_order_id, base_decimals, quote_decimals)?;
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -354,35 +376,13 @@ pub async fn cancel_limit_order(
     };
     let result = state
         .trading_service
-        .execute(EngineCommand::Cancel(command))
+        .execute_with_request_id(
+            EngineCommand::Cancel(command),
+            request_id_from_header(&headers)?,
+        )
         .await?
         .into_cancellation()?;
-    let cancelled_order = result.cancelled_order();
-
-    let price = cancelled_order.limit_price().ok_or_else(|| {
-        ApiError::internal(
-            "ORDER_CONFIGURATION_ERROR",
-            "cancelled limit order has no price",
-        )
-    })?;
-
-    let response = CancelOrderResponse {
-        order_id: cancelled_order.id().value().to_string(),
-        price: format_response_decimal(price.value(), quote_decimals)?,
-        original_quantity: format_response_decimal(
-            cancelled_order.original_quantity().value(),
-            base_decimals,
-        )?,
-        remaining_quantity: format_response_decimal(
-            cancelled_order.remaining_quantity().value(),
-            base_decimals,
-        )?,
-        side: match cancelled_order.side() {
-            Side::Buy => "buy".to_string(),
-            Side::Sell => "sell".to_string(),
-        },
-    };
-
+    let response = order_receipt::cancellation(&result, base_decimals, quote_decimals)?;
     Ok(Json(response))
 }
 
@@ -484,39 +484,15 @@ pub async fn place_market_order(
     };
     let result = state
         .trading_service
-        .execute(EngineCommand::Market(command))
+        .execute_with_request_id(
+            EngineCommand::Market(command),
+            request_id_from_header(&headers)?,
+        )
         .await?
         .into_placement()?;
 
-    let trades = result
-        .trades()
-        .iter()
-        .map(|trade| -> Result<TradeResponse, ApiError> {
-            let taker_side = match trade.taker_side() {
-                Side::Buy => "buy",
-                Side::Sell => "sell",
-            };
-
-            Ok(TradeResponse {
-                maker_order_id: trade.maker_order_id().value().to_string(),
-                taker_order_id: trade.taker_order_id().value().to_string(),
-                taker_side: taker_side.to_string(),
-                price: format_response_decimal(trade.price().value(), quote_decimals)?,
-                quantity: format_response_decimal(trade.quantity().value(), base_decimals)?,
-            })
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-
-    let response = OrderPlacementResponse {
-        order_id: result.order_id().value().to_string(),
-        trades,
-        unfilled_quantity: format_response_decimal(
-            result.unfilled_quantity().value(),
-            base_decimals,
-        )?,
-        client_order_id,
-    };
-
+    let response =
+        order_receipt::placement(&result, client_order_id, base_decimals, quote_decimals)?;
     Ok((StatusCode::CREATED, Json(response)))
 }
 
@@ -609,15 +585,14 @@ pub async fn place_stop_limit_order(
     };
     let result = state
         .trading_service
-        .execute(EngineCommand::StopLimit(command))
+        .execute_with_request_id(
+            EngineCommand::StopLimit(command),
+            request_id_from_header(&headers)?,
+        )
         .await?
         .into_placement()?;
 
-    let response = PlaceStopLimitOrderResponse {
-        order_id: result.order_id().value().to_string(),
-        client_order_id,
-    };
-
+    let response = order_receipt::stop_limit(&result, client_order_id);
     Ok((StatusCode::CREATED, Json(response)))
 }
 

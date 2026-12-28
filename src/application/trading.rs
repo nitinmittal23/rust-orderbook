@@ -65,6 +65,7 @@ pub enum EngineCommand {
     Cancel(CancelOrder),
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum EngineResult {
     Placed(OrderPlacementResult),
     Cancelled(OrderCancellationResult),
@@ -978,7 +979,10 @@ impl TradingWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::asset::AssetSymbol;
+    use crate::domain::{
+        asset::{Asset, AssetSymbol},
+        primitives::AssetAmount,
+    };
 
     #[tokio::test]
     async fn queue_pairs_each_command_with_its_sequence_and_reply() {
@@ -1032,5 +1036,161 @@ mod tests {
             second_result,
             Err(TradingServiceError::UserDisabled)
         ));
+    }
+
+    fn apply_command(
+        exchange: &mut Exchange,
+        command: &EngineCommand,
+    ) -> Result<EngineResult, ExchangeError> {
+        match command {
+            EngineCommand::Limit(order) => exchange
+                .place_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.price,
+                    order.quantity,
+                )
+                .map(EngineResult::Placed),
+            EngineCommand::Market(order) => exchange
+                .place_market_order(order.user_id, &order.pair, order.request)
+                .map(EngineResult::Placed),
+            EngineCommand::StopLimit(order) => exchange
+                .place_stop_limit_order(
+                    order.user_id,
+                    &order.pair,
+                    order.side,
+                    order.stop_price,
+                    order.limit_price,
+                    order.quantity,
+                )
+                .map(EngineResult::Placed),
+            EngineCommand::Cancel(cancel) => exchange
+                .cancel_order(cancel.user_id, &cancel.pair, cancel.order_id)
+                .map(EngineResult::Cancelled),
+        }
+    }
+
+    #[test]
+    fn replaying_numbered_commands_produces_identical_matches_and_balances() {
+        let pair = TradingPair::new(
+            AssetSymbol::new("ETH").unwrap(),
+            AssetSymbol::new("USD").unwrap(),
+        )
+        .unwrap();
+        let seller = UserId::new(1);
+        let buyer = UserId::new(2);
+        let price = Price::new(100).unwrap();
+        let tick = Price::new(1).unwrap();
+
+        let initial_exchange = || {
+            let mut exchange = Exchange::new();
+            for symbol in [pair.base(), pair.quote()] {
+                exchange
+                    .register_asset(Asset::new(symbol.clone(), 0).unwrap())
+                    .unwrap();
+            }
+            exchange
+                .create_market(pair.clone(), tick, Quantity::new(1))
+                .unwrap();
+            exchange
+                .deposit(seller, pair.base(), AssetAmount::new(10))
+                .unwrap();
+            exchange
+                .deposit(buyer, pair.quote(), AssetAmount::new(1000))
+                .unwrap();
+            exchange
+        };
+
+        let cancel_first_order = || {
+            EngineCommand::Cancel(CancelOrder {
+                user_id: seller,
+                pair: pair.clone(),
+                order_id: OrderId::new(1),
+            })
+        };
+        let commands = [
+            (
+                1,
+                EngineCommand::Limit(PlaceLimitOrder {
+                    client_order_id: "sell".into(),
+                    user_id: seller,
+                    pair: pair.clone(),
+                    side: Side::Sell,
+                    quantity: Quantity::new(3),
+                    price,
+                }),
+            ),
+            (
+                2,
+                EngineCommand::Market(PlaceMarketOrder {
+                    client_order_id: "buy".into(),
+                    user_id: buyer,
+                    pair: pair.clone(),
+                    request: MarketOrderRequest::Buy {
+                        quantity: Quantity::new(1),
+                        max_quote_amount: AssetAmount::new(100),
+                    },
+                }),
+            ),
+            (3, cancel_first_order()),
+            (4, cancel_first_order()),
+            (
+                5,
+                EngineCommand::StopLimit(PlaceStopLimitOrder {
+                    client_order_id: "stop".into(),
+                    user_id: seller,
+                    pair: pair.clone(),
+                    side: Side::Sell,
+                    quantity: Quantity::new(1),
+                    stop_price: Price::new(90).unwrap(),
+                    limit_price: Price::new(89).unwrap(),
+                }),
+            ),
+        ];
+
+        let mut first = initial_exchange();
+        let mut second = initial_exchange();
+        for (sequence, command) in &commands {
+            let result = apply_command(&mut first, command);
+            assert_eq!(
+                result,
+                apply_command(&mut second, command),
+                "command {sequence}"
+            );
+
+            match (sequence, result) {
+                (1 | 5, Ok(EngineResult::Placed(order))) => assert!(order.trades().is_empty()),
+                (2, Ok(EngineResult::Placed(order))) => {
+                    assert_eq!(order.trades().len(), 1);
+                    assert_eq!(order.trades()[0].maker_order_id(), OrderId::new(1));
+                    assert_eq!(order.trades()[0].quantity(), Quantity::new(1));
+                }
+                (3, Ok(EngineResult::Cancelled(order))) => {
+                    assert_eq!(
+                        order.cancelled_order().remaining_quantity(),
+                        Quantity::new(2)
+                    );
+                }
+                (
+                    4,
+                    Err(ExchangeError::Cancel(crate::matching::book::CancelError::OrderNotFound)),
+                ) => {}
+                _ => panic!("unexpected outcome for command {sequence}"),
+            }
+        }
+
+        assert_eq!(
+            first.market_depth(&pair, 10),
+            second.market_depth(&pair, 10)
+        );
+        for user in [seller, buyer] {
+            for symbol in [pair.base(), pair.quote()] {
+                let first_balance = first.ledger().balance(user, symbol);
+                let second_balance = second.ledger().balance(user, symbol);
+                assert_eq!(first_balance.available(), second_balance.available());
+                assert_eq!(first_balance.locked(), second_balance.locked());
+            }
+        }
     }
 }

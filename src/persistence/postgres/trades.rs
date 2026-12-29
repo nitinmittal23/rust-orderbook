@@ -32,6 +32,7 @@ pub struct TradeRecord {
 pub async fn insert(
     connection: &mut PgConnection,
     trade: &TradeInsert,
+    recorded_at: DateTime<Utc>,
 ) -> Result<TradeRecord, sqlx::Error> {
     sqlx::query_as::<_, TradeRecord>(
         r#"
@@ -44,11 +45,12 @@ pub async fn insert(
             taker_user_id,
             taker_side,
             price_atomic,
-            quantity_atomic
+            quantity_atomic,
+            created_at
         )
         VALUES (
             $1, $2, $3, $4, $5,
-            $6, $7, $8, $9
+            $6, $7, $8, $9, $10
         )
         RETURNING
             id,
@@ -73,6 +75,7 @@ pub async fn insert(
     .bind(&trade.taker_side)
     .bind(&trade.price_atomic)
     .bind(&trade.quantity_atomic)
+    .bind(recorded_at)
     .fetch_one(connection)
     .await
 }

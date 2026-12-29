@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgConnection, types::BigDecimal};
 use uuid::Uuid;
 
@@ -70,6 +71,7 @@ pub async fn insert(
 pub(crate) async fn insert_batch(
     connection: &mut PgConnection,
     movements: Vec<BalanceMovementInsert>,
+    recorded_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     if movements.is_empty() {
         return Ok(());
@@ -99,10 +101,10 @@ pub(crate) async fn insert_batch(
         r#"
         INSERT INTO balance_movements (
             operation_id, user_id, asset_id, available_delta_atomic,
-            locked_delta_atomic, movement_type, order_id, trade_id
+            locked_delta_atomic, movement_type, order_id, trade_id, created_at
         )
         SELECT operation_id, user_id, asset_id, available_delta_atomic,
-            locked_delta_atomic, movement_type, order_id, trade_id
+            locked_delta_atomic, movement_type, order_id, trade_id, $9
         FROM UNNEST(
             $1::UUID[], $2::BIGINT[], $3::BIGINT[], $4::NUMERIC[],
             $5::NUMERIC[], $6::TEXT[], $7::BIGINT[], $8::BIGINT[]
@@ -121,6 +123,7 @@ pub(crate) async fn insert_batch(
     .bind(movement_types)
     .bind(order_ids)
     .bind(trade_ids)
+    .bind(recorded_at)
     .execute(connection)
     .await?;
     Ok(())

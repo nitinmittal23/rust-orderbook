@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarketSnapshot {
     pair: TradingPair,
     last_trade_price: Option<Price>,
@@ -49,7 +49,7 @@ impl MarketSnapshot {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CancelledOrder {
     Active(Order),
     PendingStop(StopLimitOrder),

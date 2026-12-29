@@ -71,7 +71,7 @@ pub(crate) enum ExchangeRestoreError {
     ZeroNextOrderId,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrderPlacementResult {
     order_id: OrderId,
     trades: Vec<Trade>,
@@ -130,7 +130,7 @@ impl OrderPlacementResult {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrderCancellationResult {
     cancelled_order: CancelledOrder,
     order_change: OrderStateChange,

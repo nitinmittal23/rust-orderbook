@@ -63,7 +63,7 @@ pub async fn load_exchange_snapshot(db: &PgPool) -> Result<ExchangeSnapshot, Exc
     let mut transaction = begin_snapshot(db).await?;
 
     // Read the journal, deposit references, and exchange from the same database snapshot.
-    let last_completed_sequence = command_journal::last_completed_sequence(transaction.as_mut())
+    let last_completed_sequence = command_journal::last_accounted_sequence(transaction.as_mut())
         .await
         .map_err(ExchangeLoadError::Database)?;
     let deposit_references = deposits::list_references(transaction.as_mut())

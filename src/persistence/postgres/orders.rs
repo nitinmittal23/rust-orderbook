@@ -52,6 +52,7 @@ pub struct OrderRecord {
 pub async fn insert(
     connection: &mut PgConnection,
     order: &OrderInsert,
+    recorded_at: DateTime<Utc>,
 ) -> Result<OrderRecord, sqlx::Error> {
     sqlx::query_as::<_, OrderRecord>(
         r#"
@@ -70,12 +71,14 @@ pub async fn insert(
             max_quote_amount_atomic,
             sequence_number,
             triggered_at,
-            closed_at
+            closed_at,
+            created_at,
+            updated_at
         )
         VALUES (
             $1, $2, $3, $4, $5,
             $6, $7, $8, $9, $10,
-            $11, $12, $13, $14, $15
+            $11, $12, $13, $14, $15, $16, $16
         )
         RETURNING
             id,
@@ -112,6 +115,7 @@ pub async fn insert(
     .bind(order.sequence_number)
     .bind(order.triggered_at)
     .bind(order.closed_at)
+    .bind(recorded_at)
     .fetch_one(connection)
     .await
 }
@@ -119,6 +123,7 @@ pub async fn insert(
 pub async fn update(
     connection: &mut PgConnection,
     order: &OrderStateUpdate,
+    recorded_at: DateTime<Utc>,
 ) -> Result<OrderRecord, sqlx::Error> {
     sqlx::query_as::<_, OrderRecord>(
         r#"
@@ -128,18 +133,18 @@ pub async fn update(
                 WHEN kind = 'STOP_LIMIT'
                 AND status = 'PENDING_TRIGGER'
                 AND $2 <> 'PENDING_TRIGGER'
-                THEN COALESCE(triggered_at, NOW())
+                THEN COALESCE(triggered_at, $5)
                 ELSE triggered_at
             END,
             closed_at = CASE
                 WHEN $2 IN ('FILLED', 'CANCELLED', 'EXPIRED')
-                THEN COALESCE(closed_at, NOW())
+                THEN COALESCE(closed_at, $5)
                 ELSE closed_at
             END,
             status = $2,
             remaining_quantity_atomic = $3,
             sequence_number = $4,
-            updated_at = NOW()
+            updated_at = $5
         WHERE id = $1
         RETURNING
             id,
@@ -165,6 +170,29 @@ pub async fn update(
     .bind(&order.status)
     .bind(&order.remaining_quantity_atomic)
     .bind(order.sequence_number)
+    .bind(recorded_at)
+    .fetch_one(connection)
+    .await
+}
+
+pub(crate) async fn list_client_order_ids(
+    connection: &mut PgConnection,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT user_id, client_order_id FROM orders")
+        .fetch_all(connection)
+        .await
+}
+
+pub(crate) async fn client_order_id_exists(
+    connection: &mut PgConnection,
+    user_id: i64,
+    client_order_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM orders WHERE user_id = $1 AND client_order_id = $2)",
+    )
+    .bind(user_id)
+    .bind(client_order_id)
     .fetch_one(connection)
     .await
 }

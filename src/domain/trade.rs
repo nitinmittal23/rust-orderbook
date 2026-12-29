@@ -1,7 +1,7 @@
 use crate::domain::order::Side;
 use crate::domain::primitives::{OrderId, Price, Quantity, TradeSequenceNumber, UserId};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Trade {
     maker_order_id: OrderId,
     taker_order_id: OrderId,

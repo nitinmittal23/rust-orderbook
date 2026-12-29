@@ -47,15 +47,15 @@ pub async fn append_batch(
     records: &[String],
     user_ids: &[Option<i64>],
     request_ids: &[Option<Uuid>],
-) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
         "INSERT INTO trading_command_journal (sequence, command_json, request_user_id, request_id)
          SELECT sequence, record, user_id, request_id
          FROM UNNEST($1::BIGINT[], $2::TEXT[], $3::BIGINT[], $4::UUID[])
               WITH ORDINALITY AS batch(sequence, record, user_id, request_id, position)
          ORDER BY position
          ON CONFLICT (request_user_id, request_id) DO NOTHING
-         RETURNING sequence",
+         RETURNING sequence, (SELECT revision FROM trading_catalog_revision)",
     )
     .bind(sequences)
     .bind(records)
@@ -104,11 +104,17 @@ pub async fn last_sequence(connection: &mut PgConnection) -> Result<i64, sqlx::E
         .await
 }
 
-pub(crate) async fn last_completed_sequence(
+pub(crate) async fn last_accounted_sequence(
     connection: &mut PgConnection,
 ) -> Result<i64, sqlx::Error> {
+    // A later rejection can be complete while an older order still needs accounting.
+    // The restored exchange must replay from before that older order.
     sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sequence), 0) FROM trading_command_journal WHERE outcome IS NOT NULL",
+        "SELECT COALESCE(MAX(sequence), 0) FROM trading_command_journal
+         WHERE outcome IS NOT NULL AND sequence <= COALESCE(
+             (SELECT MIN(sequence)-1 FROM trading_command_journal WHERE NOT accounting_written),
+             9223372036854775807::BIGINT
+         )",
     )
     .fetch_one(connection)
     .await
@@ -148,24 +154,79 @@ pub async fn finish(
     sequence: i64,
     applied: bool,
     receipt: Option<(i32, String)>,
+    settlement_json: Option<&str>,
+    accounting_written: bool,
 ) -> Result<(), sqlx::Error> {
     let outcome = if applied { "applied" } else { "rejected" };
     let (response_status, response_json) = receipt
         .map(|(status, json)| (Some(status), Some(json)))
         .unwrap_or_default();
     let result = sqlx::query(
-        "UPDATE trading_command_journal SET outcome = $2, response_status = $3, response_json = $4
+        "UPDATE trading_command_journal
+         SET outcome = $2, response_status = $3, response_json = $4, settlement_json = $5, accounting_written = $6
          WHERE sequence = $1 AND outcome IS NULL",
     )
     .bind(sequence)
     .bind(outcome)
     .bind(response_status)
     .bind(response_json)
+    .bind(settlement_json)
+    .bind(accounting_written)
     .execute(connection)
     .await?;
     if result.rows_affected() != 1 {
         return Err(sqlx::Error::Protocol(
             "expected one pending trading command".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct UnwrittenSettlement {
+    pub sequence: i64,
+    pub command_json: String,
+    pub settlement_json: String,
+}
+
+pub(crate) async fn unwritten_settlements(
+    connection: &mut PgConnection,
+) -> Result<Vec<UnwrittenSettlement>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sequence, command_json, settlement_json FROM trading_command_journal
+         WHERE NOT accounting_written ORDER BY sequence",
+    )
+    .fetch_all(connection)
+    .await
+}
+
+pub(crate) async fn lock_next_unwritten(
+    connection: &mut PgConnection,
+) -> Result<Option<UnwrittenSettlement>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sequence, command_json, settlement_json
+         FROM trading_command_journal
+         WHERE NOT accounting_written
+         ORDER BY sequence LIMIT 1 FOR UPDATE",
+    )
+    .fetch_optional(connection)
+    .await
+}
+
+pub(crate) async fn mark_accounting_written(
+    connection: &mut PgConnection,
+    sequence: i64,
+) -> Result<(), sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE trading_command_journal SET accounting_written = TRUE
+         WHERE sequence = $1 AND NOT accounting_written",
+    )
+    .bind(sequence)
+    .execute(connection)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(sqlx::Error::Protocol(
+            "expected one unwritten settlement".into(),
         ));
     }
     Ok(())

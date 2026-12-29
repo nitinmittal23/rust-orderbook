@@ -70,8 +70,8 @@ With no seller yet, the buy stays in the book as a bid for 2 ETH at 100 USD. Ali
 
 1. **The API puts the instruction in line.** The handler creates an `EngineCommand`, such as placing a limit order or cancelling an existing order. [`TradingService::execute_with_request_id`](src/application/trading.rs) waits for space in a bounded queue, gives the command a sequence number, and sends it. The HTTP call waits on a one-shot channel, a private channel for that command's single reply.
 2. **The journal writer saves the instruction.** [`write_journal`](src/application/trading.rs) encodes each command as JSON and writes up to 32 available commands at once into the PostgreSQL journal. It sends saved commands to the matcher through a second queue. The queues move work between workers, and the journal lets the engine find unfinished work after a restart.
-3. **The matcher works out what should change.** It checks the user, assets, market, and any existing client order ID in one database query. It then matches in sequence on its own working copy of the exchange. Each order stages only its market and the balances it touches. [`PendingOrder`](src/application/trading.rs) carries the proposed live changes and the data needed to save the result. The matcher can prepare one more order while the database is saving the current one.
-4. **The settlement worker saves the result.** [`run_settlement`](src/application/trading.rs) receives the prepared work through a small queue. It writes orders, trades, balances, balance movements, and the journal outcome in a transaction. If two order commands are already ready, they can share one commit. If the first order was matched in memory but is rejected when saved, the second is recalculated if it depended on the first.
+3. **The matcher works out what should change.** It checks the user, assets, market, and client order ID in memory. The journal writer passes the current catalog revision along with each batch. When configuration changes, the matcher reloads the catalog before preparing commands that saw the newer revision. It then matches on its own working copy. Each order stages only its market and the balances it touches. [`PendingOrder`](src/application/trading.rs) carries the proposed changes and the data needed to save the result.
+4. **The settlement worker saves the result.** [`run_settlement`](src/application/trading.rs) receives the prepared work through a small queue. It writes orders, trades, balances, balance movements, and the journal outcome in a transaction. Successful orders also get a [versioned settlement record](src/application/settlement_record.rs) in the journal that can be read back alongside the original command and any request receipt. If two ready orders share a commit and the first is rejected, the second is recalculated if it depended on the first.
 5. **The live book changes and the API replies.** The settlement worker publishes successful changes to the shared exchange after PostgreSQL commits. While the write is waiting on PostgreSQL, book readers can still see the last published book. The matcher then sends the result back to the API handler. A client that disconnected can look up a saved result later.
 
 A limit order trades at its price or better, and any unfilled quantity can stay in the book. A market order trades against available prices now. A market buy also specifies `max_quote_amount` to cap spending. A stop-limit order becomes a limit order once its stop price is triggered. Cancelling an open order releases the balance reserved for its remaining quantity.
@@ -121,6 +121,19 @@ For candles, try `GET /markets/ETH/USD/candles?interval=1m&limit=50`. Order writ
 | 14–16 | Deposits and the creation of assets, markets, and users use the same ordered journal. A later order sees setup changes in the order they were submitted to the engine. |
 | 17–20 | The matcher hands a smaller package of proposed changes and results to a settlement worker. Duplicate client order IDs are rejected before matching. The public book updates only after a successful database commit. |
 | 21–23 | A private working copy lets the matcher prepare one order ahead. Two ready order commands can share a PostgreSQL commit, and request receipts let clients recover lost responses. |
+
+## Background accounting writer
+
+`cargo run -- --project-orders` starts a worker that reads orders waiting for accounting writes. It saves the order, trades, and balances and marks that entry complete in the same transaction. If the process exits mid-write, the next worker can retry that entry.
+
+To try deferred accounting after running the migrations, set `ORDERBOOK_ASYNC_ACCOUNTING=1` on the trading instances and run the worker in a separate terminal with the same database URL:
+
+```sh
+ORDERBOOK_ASYNC_ACCOUNTING=1 cargo run -- --standby --auto-promote
+cargo run -- --project-orders
+```
+
+The API replies after the result is durable in the journal. The live book, order list, and available balances can show it before the accounting write completes. Trade history and charts may lag until the writer catches up. A newly active matcher finishes outstanding accounting work before accepting orders. Deposits and setup commands also wait for earlier accounting writes. The default trading mode saves the accounting rows before replying.
 
 ## Where to look in the code
 

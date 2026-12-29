@@ -3,7 +3,7 @@ use crate::domain::{
     primitives::{OrderId, Price, Quantity, SequenceNumber, UserId},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StopLimitOrder {
     id: OrderId,
     user_id: UserId,

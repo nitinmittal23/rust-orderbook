@@ -183,6 +183,7 @@ impl From<&TradingServiceError> for ApiError {
             }
 
             TradingServiceError::WorkerUnavailable
+            | TradingServiceError::Accounting(_)
             | TradingServiceError::JournalEncode(_)
             | TradingServiceError::JournalDecode(_)
             | TradingServiceError::JournalSequenceMismatch => Self {

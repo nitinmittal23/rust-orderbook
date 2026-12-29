@@ -8,7 +8,7 @@ pub struct Balance {
     locked: AssetAmount,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BalanceMovementReason {
     Deposit,
     OrderLock {
@@ -24,14 +24,14 @@ pub enum BalanceMovementReason {
     AdminAdjustment,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BalanceDelta {
     Increase(AssetAmount),
     Decrease(AssetAmount),
     Unchanged,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BalanceMovement {
     user_id: UserId,
     asset: AssetSymbol,
@@ -40,7 +40,7 @@ pub struct BalanceMovement {
     reason: BalanceMovementReason,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BalanceSnapshot {
     user_id: UserId,
     asset: AssetSymbol,
@@ -214,6 +214,16 @@ impl Ledger {
 
     pub fn balance(&self, user_id: UserId, asset: &AssetSymbol) -> Balance {
         self.find_balance(user_id, asset).unwrap_or_default()
+    }
+
+    pub(crate) fn balances_for(
+        &self,
+        user_id: UserId,
+    ) -> impl Iterator<Item = (&AssetSymbol, &Balance)> {
+        self.balances
+            .get(&user_id)
+            .into_iter()
+            .flat_map(|balances| balances.iter())
     }
 
     fn find_balance(&self, user_id: UserId, asset: &AssetSymbol) -> Option<Balance> {

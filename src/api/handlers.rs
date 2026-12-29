@@ -29,9 +29,10 @@ use crate::{
 };
 
 use super::{
+    account_orders::read_orders,
     decimal::parse_decimal,
     dto::{
-        AccountBalancesResponse, AccountOrderResponse, AccountOrdersResponse, AccountTradeResponse,
+        AccountBalancesResponse, AccountOrdersResponse, AccountTradeResponse,
         AccountTradesResponse, AssetResponse, BalanceResponse, BookTickerResponse,
         CancelOrderResponse, CandleResponse, CandlesQuery, CandlesResponse, CreateAssetRequest,
         CreateMarketRequest, CreateUserRequest, DepositAssetRequest, DepositAssetResponse,
@@ -1073,6 +1074,27 @@ pub async fn open_orders(
     let user_id = user_id_from_header(&headers)?;
     let user_id = i64::try_from(user_id.value())
         .map_err(|_| ApiError::unauthorized("INVALID_USER_ID", "X-User-Id is invalid"))?;
+    if state.defer_accounting {
+        let orders = read_orders(&state, user_id, Some((&base, &quote)))
+            .await?
+            .into_iter()
+            .map(|order| {
+                let price = order.price.ok_or_else(|| {
+                    ApiError::internal("INVALID_STORED_ORDER", "open order is missing its price")
+                })?;
+                Ok(OpenOrderResponse {
+                    order_id: order.order_id,
+                    side: order.side,
+                    kind: order.kind,
+                    status: order.status,
+                    remaining_quantity: order.remaining_quantity,
+                    price,
+                    created_at: order.created_at,
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        return Ok(Json(OpenOrdersResponse { orders }));
+    }
     let records = sqlx::query_as::<_, OpenOrderRecord>(
         r#"
         SELECT o.id, o.side, o.kind, o.status, o.remaining_quantity_atomic,
@@ -1120,22 +1142,6 @@ pub async fn open_orders(
     Ok(Json(OpenOrdersResponse { orders }))
 }
 
-#[derive(FromRow)]
-struct AccountOrderRecord {
-    id: i64,
-    base: String,
-    quote: String,
-    side: String,
-    kind: String,
-    status: String,
-    original_quantity_atomic: BigDecimal,
-    remaining_quantity_atomic: BigDecimal,
-    limit_price_atomic: Option<BigDecimal>,
-    base_decimals: i16,
-    quote_decimals: i16,
-    created_at: chrono::DateTime<chrono::Utc>,
-}
-
 pub async fn account_orders(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1143,53 +1149,7 @@ pub async fn account_orders(
     let user_id = user_id_from_header(&headers)?;
     let user_id = i64::try_from(user_id.value())
         .map_err(|_| ApiError::unauthorized("INVALID_USER_ID", "X-User-Id is invalid"))?;
-    let records = sqlx::query_as::<_, AccountOrderRecord>(
-        r#"
-        SELECT o.id, b.symbol AS base, q.symbol AS quote, o.side, o.kind, o.status,
-               o.original_quantity_atomic, o.remaining_quantity_atomic, o.limit_price_atomic,
-               b.decimals AS base_decimals, q.decimals AS quote_decimals, o.created_at
-        FROM orders o
-        JOIN markets m ON m.id = o.market_id
-        JOIN assets b ON b.id = m.base_asset_id
-        JOIN assets q ON q.id = m.quote_asset_id
-        WHERE o.user_id = $1
-        ORDER BY o.created_at DESC, o.id DESC
-        LIMIT 200
-        "#,
-    )
-    .bind(user_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|_| ApiError::internal("ORDERS_UNAVAILABLE", "account orders could not be loaded"))?;
-    let mut orders = Vec::with_capacity(records.len());
-    for record in records {
-        let base_decimals = u8::try_from(record.base_decimals)
-            .map_err(|_| ApiError::internal("INVALID_STORED_ORDER", "invalid base precision"))?;
-        let quote_decimals = u8::try_from(record.quote_decimals)
-            .map_err(|_| ApiError::internal("INVALID_STORED_ORDER", "invalid quote precision"))?;
-        orders.push(AccountOrderResponse {
-            order_id: record.id.to_string(),
-            base: record.base,
-            quote: record.quote,
-            side: record.side.to_ascii_lowercase(),
-            kind: record.kind.to_ascii_lowercase().replace('_', "-"),
-            status: record.status.to_ascii_lowercase().replace('_', "-"),
-            original_quantity: format_response_decimal(
-                stored_atomic_to_u128(&record.original_quantity_atomic)?,
-                base_decimals,
-            )?,
-            remaining_quantity: format_response_decimal(
-                stored_atomic_to_u128(&record.remaining_quantity_atomic)?,
-                base_decimals,
-            )?,
-            price: record
-                .limit_price_atomic
-                .as_ref()
-                .map(|value| format_response_decimal(stored_atomic_to_u128(value)?, quote_decimals))
-                .transpose()?,
-            created_at: record.created_at.to_rfc3339(),
-        });
-    }
+    let orders = read_orders(&state, user_id, None).await?;
     Ok(Json(AccountOrdersResponse { orders }))
 }
 
@@ -1271,6 +1231,25 @@ pub async fn account_balances(
     headers: HeaderMap,
 ) -> Result<Json<AccountBalancesResponse>, ApiError> {
     let user_id = user_id_from_header(&headers)?;
+    if state.defer_accounting {
+        let exchange = state.exchange.lock().await;
+        let mut balances = Vec::new();
+        for (symbol, balance) in exchange.ledger().balances_for(user_id) {
+            let decimals = exchange
+                .asset(symbol)
+                .ok_or_else(|| {
+                    ApiError::internal("INVALID_STORED_BALANCE", "invalid asset precision")
+                })?
+                .decimals();
+            balances.push(BalanceResponse {
+                asset: symbol.as_str().to_owned(),
+                available: format_response_decimal(balance.available().value(), decimals)?,
+                locked: format_response_decimal(balance.locked().value(), decimals)?,
+            });
+        }
+        balances.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
+        return Ok(Json(AccountBalancesResponse { balances }));
+    }
     let user_id = i64::try_from(user_id.value())
         .map_err(|_| ApiError::unauthorized("INVALID_USER_ID", "X-User-Id is invalid"))?;
     let records = sqlx::query_as::<_, AccountBalanceRecord>(

@@ -17,6 +17,7 @@ pub struct AppState {
     pub(crate) db: PgPool,
     pub(crate) trading_service: TradingService,
     pub(crate) market_data_service: MarketDataService,
+    pub(crate) defer_accounting: bool,
 }
 
 impl AppState {
@@ -24,6 +25,7 @@ impl AppState {
         exchange: Exchange,
         db: PgPool,
         connections: TradingConnections,
+        defer_accounting: bool,
     ) -> Result<(Self, JoinHandle<Result<(), TradingServiceError>>), TradingServiceError> {
         let exchange = Arc::new(Mutex::new(exchange));
         let (trading_service, worker) = TradingService::start(
@@ -31,6 +33,7 @@ impl AppState {
             &db,
             connections.matcher,
             connections.writer,
+            defer_accounting,
         )
         .await?;
         let market_data_service = MarketDataService::new(db.clone());
@@ -40,6 +43,7 @@ impl AppState {
                 db,
                 trading_service,
                 market_data_service,
+                defer_accounting,
             },
             worker,
         ))

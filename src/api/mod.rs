@@ -6,6 +6,7 @@ use axum::{
 use metrics_exporter_prometheus::PrometheusHandle;
 pub use state::AppState;
 
+mod account_orders;
 mod book_events;
 mod decimal;
 mod dto;

@@ -1,6 +1,10 @@
 use orderbook::{
     api::{self, AppState},
-    application::{loader::load_exchange, standby::run_standby},
+    application::{
+        loader::load_exchange,
+        order_projection::{finish_outstanding_orders, run_order_projector},
+        standby::run_standby,
+    },
     observability::install_metrics_recorder,
     persistence::postgres::{command_journal, create_pool},
 };
@@ -8,6 +12,7 @@ use orderbook::{
 enum StartupMode {
     Active,
     Standby { auto_promote: bool },
+    OrderProjector,
 }
 
 #[tokio::main]
@@ -17,6 +22,7 @@ async fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mode = match args.as_slice() {
         [] => StartupMode::Active,
+        [project] if project == "--project-orders" => StartupMode::OrderProjector,
         [standby] if standby == "--standby" => StartupMode::Standby {
             auto_promote: false,
         },
@@ -24,7 +30,7 @@ async fn main() {
             StartupMode::Standby { auto_promote: true }
         }
         _ => {
-            eprintln!("Usage: orderbook [--standby [--auto-promote]]");
+            eprintln!("Usage: orderbook [--standby [--auto-promote] | --project-orders]");
             std::process::exit(2);
         }
     };
@@ -35,6 +41,12 @@ async fn main() {
         .await
         .expect("failed to connect to PostgreSQL");
     let connections = match mode {
+        StartupMode::OrderProjector => {
+            run_order_projector(&db)
+                .await
+                .expect("order projector failed");
+            return;
+        }
         StartupMode::Active => command_journal::try_open_trading(&db)
             .await
             .expect("failed to acquire trading locks")
@@ -49,12 +61,16 @@ async fn main() {
     };
 
     let metrics_handle = install_metrics_recorder();
-    // The database is authoritative if the old active committed ahead of the standby.
+    // Restore a complete accounting snapshot before recovering unfinished commands.
+    finish_outstanding_orders(&db)
+        .await
+        .expect("failed to finish outstanding order accounting");
     let exchange = load_exchange(&db)
         .await
         .expect("failed to restore exchange");
 
-    let (state, worker) = AppState::new(exchange, db, connections)
+    let defer_accounting = std::env::var("ORDERBOOK_ASYNC_ACCOUNTING").as_deref() == Ok("1");
+    let (state, worker) = AppState::new(exchange, db, connections, defer_accounting)
         .await
         .expect("failed to recover trading commands");
     let app = api::router(state, metrics_handle);

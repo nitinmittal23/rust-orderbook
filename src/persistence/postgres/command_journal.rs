@@ -5,15 +5,26 @@ use uuid::Uuid;
 const TRADING_WORKER_LOCK: i64 = 0x41535452415f4f42;
 const JOURNAL_WRITER_LOCK: i64 = 0x41535452415f4f43;
 
-pub async fn open_matcher(db: &PgPool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
-    open_locked(db, TRADING_WORKER_LOCK).await
+pub struct TradingConnections {
+    pub(crate) matcher: PoolConnection<Postgres>,
+    pub(crate) writer: PoolConnection<Postgres>,
 }
 
-pub async fn open_writer(db: &PgPool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
-    open_locked(db, JOURNAL_WRITER_LOCK).await
+pub async fn try_open_trading(db: &PgPool) -> Result<Option<TradingConnections>, sqlx::Error> {
+    let Some(matcher) = try_open_locked(db, TRADING_WORKER_LOCK).await? else {
+        return Ok(None);
+    };
+    let Some(writer) = try_open_locked(db, JOURNAL_WRITER_LOCK).await? else {
+        // Dropping the matcher connection also releases its lock.
+        return Ok(None);
+    };
+    Ok(Some(TradingConnections { matcher, writer }))
 }
 
-async fn open_locked(db: &PgPool, lock: i64) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+async fn try_open_locked(
+    db: &PgPool,
+    lock: i64,
+) -> Result<Option<PoolConnection<Postgres>>, sqlx::Error> {
     let mut connection = db.acquire().await?;
     // The lock belongs to this connection. Close it instead of returning it to the pool.
     connection.close_on_drop();
@@ -22,14 +33,12 @@ async fn open_locked(db: &PgPool, lock: i64) -> Result<PoolConnection<Postgres>,
         .fetch_one(&mut *connection)
         .await?;
     if !acquired {
-        return Err(sqlx::Error::Protocol(
-            "another trading instance holds the database lock".into(),
-        ));
+        return Ok(None);
     }
     sqlx::query("SET synchronous_commit = on")
         .execute(&mut *connection)
         .await?;
-    Ok(connection)
+    Ok(Some(connection))
 }
 
 pub async fn append_batch(
@@ -93,6 +102,45 @@ pub async fn last_sequence(connection: &mut PgConnection) -> Result<i64, sqlx::E
     sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM trading_command_journal")
         .fetch_one(connection)
         .await
+}
+
+pub(crate) async fn last_completed_sequence(
+    connection: &mut PgConnection,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence), 0) FROM trading_command_journal WHERE outcome IS NOT NULL",
+    )
+    .fetch_one(connection)
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+pub struct CompletedCommand {
+    pub sequence: i64,
+    pub command_json: String,
+    pub applied: bool,
+}
+
+/// Read the next journal entry when its outcome is visible.
+pub async fn next_completed(
+    db: &PgPool,
+    after_sequence: i64,
+) -> Result<Option<CompletedCommand>, sqlx::Error> {
+    // Pick the next entry before checking its outcome so a pending entry is never skipped.
+    sqlx::query_as(
+        "SELECT sequence, command_json, outcome = 'applied' AS applied
+         FROM (
+             SELECT sequence, command_json, outcome
+             FROM trading_command_journal
+             WHERE sequence > $1
+             ORDER BY sequence
+             LIMIT 1
+         ) AS next_command
+         WHERE outcome IS NOT NULL",
+    )
+    .bind(after_sequence)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn finish(

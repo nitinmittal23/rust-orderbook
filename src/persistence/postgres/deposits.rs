@@ -21,6 +21,14 @@ pub struct DepositRecord {
     pub status: String,
 }
 
+pub(crate) async fn list_references(
+    connection: &mut PgConnection,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT reference_id FROM deposits")
+        .fetch_all(connection)
+        .await
+}
+
 pub async fn insert_if_absent(
     connection: &mut PgConnection,
     deposit: &DepositInsert,

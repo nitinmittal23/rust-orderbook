@@ -115,7 +115,7 @@ impl EngineCommand {
         }
     }
 
-    fn prepare<'a>(
+    pub(crate) fn prepare<'a>(
         &self,
         exchange: &'a mut Exchange,
     ) -> Result<PreparedTrade<'a, EngineResult>, TradingServiceError> {

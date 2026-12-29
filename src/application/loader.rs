@@ -1,6 +1,6 @@
 use num_traits::ToPrimitive;
-use sqlx::{PgPool, types::BigDecimal};
-use std::collections::HashMap;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, types::BigDecimal};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     domain::{
@@ -13,13 +13,19 @@ use crate::{
         stop_order::StopLimitOrder,
     },
     exchange::Exchange,
-    persistence::postgres::{assets, balances, markets, orders},
+    persistence::postgres::{assets, balances, command_journal, deposits, markets, orders},
 };
 
 #[derive(Debug)]
 pub enum ExchangeLoadError {
     Database(sqlx::Error),
     InvalidPersistedState(String),
+}
+
+pub struct ExchangeSnapshot {
+    pub exchange: Exchange,
+    pub last_completed_sequence: i64,
+    pub(crate) deposit_references: HashSet<String>,
 }
 
 fn atomic_to_u128(value: &BigDecimal, field: &str) -> Result<u128, ExchangeLoadError> {
@@ -44,6 +50,40 @@ fn positive_i64_to_u64(value: i64, field: &str) -> Result<u64, ExchangeLoadError
 }
 
 pub async fn load_exchange(db: &PgPool) -> Result<Exchange, ExchangeLoadError> {
+    let mut transaction = begin_snapshot(db).await?;
+    let exchange = restore_exchange(transaction.as_mut()).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(ExchangeLoadError::Database)?;
+    Ok(exchange)
+}
+
+pub async fn load_exchange_snapshot(db: &PgPool) -> Result<ExchangeSnapshot, ExchangeLoadError> {
+    let mut transaction = begin_snapshot(db).await?;
+
+    // Read the journal, deposit references, and exchange from the same database snapshot.
+    let last_completed_sequence = command_journal::last_completed_sequence(transaction.as_mut())
+        .await
+        .map_err(ExchangeLoadError::Database)?;
+    let deposit_references = deposits::list_references(transaction.as_mut())
+        .await
+        .map_err(ExchangeLoadError::Database)?
+        .into_iter()
+        .collect();
+    let exchange = restore_exchange(transaction.as_mut()).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(ExchangeLoadError::Database)?;
+    Ok(ExchangeSnapshot {
+        exchange,
+        last_completed_sequence,
+        deposit_references,
+    })
+}
+
+async fn begin_snapshot(db: &PgPool) -> Result<Transaction<'_, Postgres>, ExchangeLoadError> {
     let mut transaction = db.begin().await.map_err(ExchangeLoadError::Database)?;
 
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -51,27 +91,31 @@ pub async fn load_exchange(db: &PgPool) -> Result<Exchange, ExchangeLoadError> {
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let asset_rows = assets::list_all(transaction.as_mut())
+    Ok(transaction)
+}
+
+async fn restore_exchange(connection: &mut PgConnection) -> Result<Exchange, ExchangeLoadError> {
+    let asset_rows = assets::list_all(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let market_rows = markets::list_all(transaction.as_mut())
+    let market_rows = markets::list_all(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let balance_rows = balances::list_all(transaction.as_mut())
+    let balance_rows = balances::list_all(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let active_order_rows = orders::list_active(transaction.as_mut())
+    let active_order_rows = orders::list_active(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let pending_stop_rows = orders::list_pending_stops(transaction.as_mut())
+    let pending_stop_rows = orders::list_pending_stops(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
-    let maximum_order_id = orders::max_id(transaction.as_mut())
+    let maximum_order_id = orders::max_id(connection)
         .await
         .map_err(ExchangeLoadError::Database)?;
 
@@ -440,11 +484,6 @@ pub async fn load_exchange(db: &PgPool) -> Result<Exchange, ExchangeLoadError> {
                 "could not restore next order id: {error:?}",
             ))
         })?;
-
-    transaction
-        .commit()
-        .await
-        .map_err(ExchangeLoadError::Database)?;
 
     Ok(exchange)
 }

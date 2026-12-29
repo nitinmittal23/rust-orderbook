@@ -21,6 +21,18 @@ curl -fsS http://127.0.0.1:3000/health
 cargo test
 ```
 
+### Run a standby locally
+
+Leave the active backend running. In a second terminal, use the same `DATABASE_URL` and run:
+
+```sh
+cargo run -- --standby
+```
+
+The standby takes a snapshot of the saved exchange and prints the command number it started from. Place or cancel an order through the active backend and watch the standby terminal for the new command number. The standby reads PostgreSQL and updates its own copy in memory. The active process serves HTTP and saves results. Use Ctrl+C to stop the standby.
+
+To try automatic takeover on the same machine, start the second terminal with `cargo run -- --standby --auto-promote`. Use a database role that can write when it becomes active. Stop the original active process and leave the standby running. After it acquires both PostgreSQL locks, it reloads the latest saved exchange, settles unfinished journal commands, and starts serving HTTP on the same port.
+
 ## Place your first order
 
 Run this against a fresh development database. The script uses `jq` to read the new user's ID and `uuidgen` to create an order request ID. The simple market below trades ETH for USD, with a minimum increment of one dollar for price and one ETH for quantity.
@@ -128,4 +140,4 @@ For candles, try `GET /markets/ETH/USD/candles?interval=1m&limit=50`. Order writ
 
 The optional local dashboard can be started with `docker compose -f docker-compose.observability.yml up -d`. Grafana is at `http://localhost:3100` and Prometheus is at `http://localhost:9090`. The bundled scrape target is `host.docker.internal:3000`, so the Prometheus container needs to reach the backend there.
 
-The backend uses an LMAX-inspired pipeline with bounded Tokio channels and a single active matcher enforced by PostgreSQL advisory locks. It recovers by restarting and replaying unfinished commands. Standby matchers, automatic failover, and a live streaming API have yet to be implemented.
+The backend uses an LMAX-inspired pipeline with bounded Tokio channels and a single active matcher enforced by PostgreSQL advisory locks. It recovers by replaying unfinished commands. Standby mode follows the journal, and automatic takeover is opt-in.
